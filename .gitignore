@@ -11,6 +11,8 @@ node_modules/
 dist/
 .wrangler/
 coverage/
+prototypes/m0/public/fixtures/
+
 
 # OS / Editor
 .DS_Store

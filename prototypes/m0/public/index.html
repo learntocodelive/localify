@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#0b1120" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+    <title>Localify — Milestone 0 Prototype</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <main class="shell">
+      <header class="topbar">
+        <div class="brand">
+          <img src="/icon.svg" alt="" width="32" height="32" />
+          <div>
+            <h1>Localify M0</h1>
+            <p class="subtitle">SW 1 MiB Range slices · Offline seek · Media Session</p>
+          </div>
+        </div>
+        <span id="sw-badge" class="badge badge-warn">SW loading…</span>
+      </header>
+
+      <section class="card">
+        <div class="controls-grid">
+          <label class="toggle">
+            <input type="checkbox" id="offline-toggle" />
+            <span>Offline-Only Mode (block upstream fetches)</span>
+          </label>
+          <label class="toggle">
+            <input type="checkbox" id="blob-toggle" />
+            <span>Use Blob URL fallback when fully cached</span>
+          </label>
+          <label class="toggle">
+            <input type="checkbox" id="autoplay-toggle" checked />
+            <span>Auto-advance to next track</span>
+          </label>
+          <label class="toggle">
+            <input type="checkbox" id="prefetch-toggle" checked />
+            <span>Opportunistic prefetch (active + next slice 0)</span>
+          </label>
+        </div>
+
+        <div class="btn-row">
+          <button id="btn-run-probes" class="btn btn-primary" type="button">Run SW Range Probes</button>
+          <button id="btn-persist" class="btn" type="button">Request Storage Persist</button>
+          <button id="btn-download-all" class="btn" type="button">Download All Tracks</button>
+          <button id="btn-clear-cache" class="btn btn-danger" type="button">Clear Media Cache</button>
+          <button id="btn-reset-stats" class="btn" type="button">Reset Telemetry</button>
+        </div>
+
+        <div id="probe-banner" class="probe-banner" hidden>
+          <strong id="probe-title">Probes idle</strong>
+          <span id="probe-detail" class="small"></span>
+        </div>
+      </section>
+
+      <section class="card now-playing">
+        <div class="np-head">
+          <img id="np-cover" class="cover" src="/icon.svg" alt="Track cover" width="72" height="72" />
+          <div class="np-meta">
+            <div id="np-state" class="state-pill">IDLE</div>
+            <h2 id="np-title">Select a track to play</h2>
+            <p id="np-artist" class="muted">Persistent &lt;audio&gt; + Media Session API</p>
+            <p id="np-source" class="mono small muted">—</p>
+          </div>
+        </div>
+
+        <audio id="audio" preload="metadata" playsinline></audio>
+
+        <div class="seek-row">
+          <span id="time-cur" class="mono small">0:00</span>
+          <input id="seek-bar" type="range" min="0" max="100" step="0.1" value="0" />
+          <span id="time-dur" class="mono small">0:00</span>
+        </div>
+
+        <div class="transport">
+          <button id="btn-prev" class="btn" type="button">⏮ Prev</button>
+          <button id="btn-back10" class="btn" type="button">-10s</button>
+          <button id="btn-play" class="btn btn-primary" type="button">▶ Play</button>
+          <button id="btn-fwd10" class="btn" type="button">+10s</button>
+          <button id="btn-next" class="btn" type="button">Next ⏭</button>
+          <button id="btn-end" class="btn" type="button" title="Jump to 3 seconds before end to test auto-advance">Jump -3s</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <h3>Tracks &amp; Slice Status</h3>
+        <div id="track-list" class="track-list"></div>
+      </section>
+
+      <section class="card stats-grid">
+        <div class="stat"><span class="label">Upstream Reqs</span><strong id="st-upstream-reqs">0</strong></div>
+        <div class="stat"><span class="label">Upstream Bytes</span><strong id="st-upstream-bytes">0 B</strong></div>
+        <div class="stat"><span class="label">Cache Hits</span><strong id="st-hits">0</strong></div>
+        <div class="stat"><span class="label">Cache Misses</span><strong id="st-misses">0</strong></div>
+        <div class="stat"><span class="label">Coalesced</span><strong id="st-coalesced">0</strong></div>
+        <div class="stat"><span class="label">Redundant %</span><strong id="st-redundant">0.0%</strong></div>
+        <div class="stat"><span class="label">206 / 416 / 503</span><strong id="st-codes">0 / 0 / 0</strong></div>
+        <div class="stat"><span class="label">Storage</span><strong id="st-storage">—</strong></div>
+      </section>
+
+      <section class="card">
+        <div class="log-head">
+          <h3>Live Telemetry &amp; Lock-Screen Event Log</h3>
+          <span id="ms-status" class="muted small">Media Session: checking…</span>
+        </div>
+        <pre id="event-log" class="log"></pre>
+      </section>
+    </main>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>
