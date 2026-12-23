@@ -1,0 +1,18 @@
+# Localify local setup config & secrets (NEVER commit)
+.localify/
+.env
+.env.*
+!.env.example
+.dev.vars
+.dev.vars.*
+
+# Node / Build / Cloudflare
+node_modules/
+dist/
+.wrangler/
+coverage/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.log

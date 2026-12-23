@@ -1,0 +1,16 @@
+{
+  "name": "localify",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Self-hosted, free-tier personal music PWA with one-time device caching and agent ingestion.",
+  "type": "module",
+  "packageManager": "pnpm@10.28.0",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "setup": "node scripts/setup.mjs",
+    "setup:check": "node scripts/setup.mjs --check",
+    "setup:reset": "node scripts/setup.mjs --reset"
+  }
+}
