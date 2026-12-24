@@ -58,6 +58,7 @@ import {
   handleExchangePairing,
   handleLookupPairing,
 } from './pairing.js';
+import { handleExport, handleRestore } from './export.js';
 
 const SECURITY_HEADERS = Object.freeze({
   'x-content-type-options': 'nosniff',
@@ -212,7 +213,7 @@ async function handleHealth(env) {
   return jsonOk({
     ok: dbOk && storage.configured,
     version: 'v1',
-    milestone: 5,
+    milestone: 6,
     instanceName: env.INSTANCE_NAME || 'localify',
     dbOk,
     storageProfile: storage.profile,
@@ -777,6 +778,21 @@ export async function handleRequest(request, env) {
         const parsed = await readJsonBody(request);
         if (!parsed.ok) return parsed.response;
         return await handleBatchMutations(env, actor, parsed.data);
+      }
+
+      if (sub === '/export' && method === 'GET') {
+        const actor = await authenticate(request, env);
+        const denied = requireScope(actor, SCOPES.ADMIN);
+        if (denied) return denied;
+        return await handleExport(env);
+      }
+
+      if (sub === '/admin/restore' && method === 'POST') {
+        const { error } = await requireSessionAndCsrf(request, env, SCOPES.ADMIN);
+        if (error) return error;
+        const parsed = await readJsonBody(request);
+        if (!parsed.ok) return parsed.response;
+        return await handleRestore(env, parsed.data);
       }
 
       if (sub === '/admin/gc' && method === 'POST') {

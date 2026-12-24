@@ -1211,9 +1211,11 @@ async function main() {
   }
 
   console.log('');
-  console.log(c.bold('Next step:'));
-  console.log('  Do NOT paste any keys or tokens into chat.');
-  console.log('  Just reply "setup done" (or share `pnpm run setup:check` output) and we can start Milestone 0.');
+  console.log(c.bold('Next steps:'));
+  console.log('  1. Apply D1 migrations : pnpm run db:migrate');
+  console.log('  2. Deploy Worker + PWA : pnpm run deploy');
+  console.log('  3. Check config health : pnpm run setup:check');
+  console.log('  Do NOT paste any keys or tokens into chat or commit .localify/.');
   console.log('');
 }
 

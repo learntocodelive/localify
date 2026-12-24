@@ -10,6 +10,7 @@ import {
   ERROR_CODES,
   MAX_ARTWORK_BYTES,
   MAX_TRACK_BYTES,
+  TOMBSTONE_RETENTION_MS,
   UPLOAD_TTL_MS,
   isValidUuid,
   isValidWebpHeader,
@@ -939,5 +940,59 @@ export async function runGarbageCollection(env, { nowMs = Date.now(), limit = 25
     }
   }
 
-  return { ok: true, expiredUploads: expiredCount, deletedObjects, skippedReferenced, failedJobs };
+  // 3. Delete expired device-code pairing rows
+  const pairingsDel = await env.DB.prepare(`DELETE FROM pairings WHERE expires_at <= ?`)
+    .bind(nowMs)
+    .run();
+  const prunedPairings = Number(pairingsDel?.meta?.changes) || 0;
+
+  // 4. Prune >90-day sync changes & mutation idempotency receipts, advancing min_sync_cursor atomically
+  const cutoffMs = nowMs - TOMBSTONE_RETENTION_MS;
+  const floorRow = await env.DB.prepare(`SELECT value_json FROM settings WHERE key = 'min_sync_cursor'`).first();
+  let minSyncCursor = 0;
+  if (floorRow?.value_json) {
+    try {
+      const parsed = Number(JSON.parse(floorRow.value_json));
+      if (Number.isInteger(parsed) && parsed >= 0) minSyncCursor = parsed;
+    } catch {
+      minSyncCursor = 0;
+    }
+  }
+
+  const pruneHead = await env.DB.prepare(`SELECT MAX(seq) AS max_seq FROM changes WHERE changed_at < ?`)
+    .bind(cutoffMs)
+    .first();
+  const maxPrunedSeq = Number(pruneHead?.max_seq) || 0;
+  let prunedChanges = 0;
+
+  if (maxPrunedSeq > 0) {
+    const nextFloor = Math.max(minSyncCursor, maxPrunedSeq + 1);
+    const [delChangesRes] = await env.DB.batch([
+      env.DB.prepare(`DELETE FROM changes WHERE changed_at < ? AND seq <= ?`).bind(cutoffMs, maxPrunedSeq),
+      env.DB.prepare(
+        `INSERT INTO settings (key, value_json) VALUES ('min_sync_cursor', ?)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json
+         WHERE CAST(settings.value_json AS INTEGER) < CAST(excluded.value_json AS INTEGER)`,
+      ).bind(JSON.stringify(nextFloor)),
+    ]);
+    prunedChanges = Number(delChangesRes?.meta?.changes) || 0;
+    minSyncCursor = nextFloor;
+  }
+
+  const mutDel = await env.DB.prepare(`DELETE FROM mutations WHERE created_at < ?`)
+    .bind(cutoffMs)
+    .run();
+  const prunedMutations = Number(mutDel?.meta?.changes) || 0;
+
+  return {
+    ok: true,
+    expiredUploads: expiredCount,
+    deletedObjects,
+    skippedReferenced,
+    failedJobs,
+    prunedPairings,
+    prunedChanges,
+    prunedMutations,
+    minSyncCursor,
+  };
 }

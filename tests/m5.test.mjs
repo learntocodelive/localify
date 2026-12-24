@@ -271,10 +271,10 @@ test('Pairing lifecycle: create, hashed storage, lookup, least-privilege approve
   const h = await setupHarness();
   const owner = await h.loginOwner();
 
-  // Health reports milestone 5
+  // Health reports milestone 5+
   const health = await h.req('/api/v1/health');
   assert.equal(health.status, 200);
-  assert.equal(health.data.milestone, 5);
+  assert.ok(health.data.milestone >= 5);
 
   // 1. Create pairing requesting default + sensitive scopes
   const requestedScopes = [...DEFAULT_AGENT_SCOPES, SCOPES.TRACKS_DELETE, SCOPES.ADMIN];

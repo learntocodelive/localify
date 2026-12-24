@@ -1,5 +1,6 @@
 # Localify local setup config & secrets (NEVER commit)
 .localify/
+backups/
 .env
 .env.*
 !.env.example

@@ -828,23 +828,38 @@ async function cmdUploads(positionals, flags) {
 
 async function cmdExport(flags) {
   const creds = requireCreds();
+  const scopes = Array.isArray(creds?.credential?.scopes) ? creds.credential.scopes : [];
   let payload;
-  const expRes = await apiRequest(creds.url, '/api/v1/export', { token: creds.token });
-  if (expRes.ok) {
-    payload = expRes.data;
-  } else if (expRes.status === 404 || expRes.status === 405) {
+  if (scopes.includes('admin')) {
+    const expRes = await apiRequest(creds.url, '/api/v1/export', { token: creds.token });
+    if (expRes.ok) {
+      payload = expRes.data;
+    } else if (expRes.status === 404 || expRes.status === 405) {
+      const lib = await fetchAllLibrary(creds);
+      payload = {
+        exportedAt: new Date().toISOString(),
+        source: creds.url,
+        libraryId: lib.libraryId,
+        cursor: lib.cursor,
+        tracks: lib.tracks,
+        playlists: lib.playlists,
+        playlistItems: lib.playlistItems,
+      };
+    } else {
+      unwrapApiResponse(expRes, 'Failed to export library');
+    }
+  } else {
     const lib = await fetchAllLibrary(creds);
     payload = {
       exportedAt: new Date().toISOString(),
       source: creds.url,
       libraryId: lib.libraryId,
       cursor: lib.cursor,
+      partial: true,
       tracks: lib.tracks,
       playlists: lib.playlists,
       playlistItems: lib.playlistItems,
     };
-  } else {
-    unwrapApiResponse(expRes, 'Failed to export library');
   }
 
   if (typeof flags.out === 'string' && flags.out.trim()) {
