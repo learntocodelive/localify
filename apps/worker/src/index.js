@@ -677,7 +677,18 @@ export async function handleRequest(request, env) {
     }
 
     if (env.ASSETS) {
-      return await env.ASSETS.fetch(request);
+      const assetRes = await env.ASSETS.fetch(request);
+      if (pathname === '/sw.js') {
+        const headers = new Headers(assetRes.headers);
+        headers.set('cache-control', 'no-cache, must-revalidate');
+        headers.set('service-worker-allowed', '/');
+        return new Response(assetRes.body, {
+          status: assetRes.status,
+          statusText: assetRes.statusText,
+          headers,
+        });
+      }
+      return assetRes;
     }
     return jsonError(ERROR_CODES.NOT_FOUND, 'Not found.', 404);
   } catch (err) {

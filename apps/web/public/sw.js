@@ -1,0 +1,222 @@
+/**
+ * Localify v1 Service Worker (ES module).
+ * - Serves synthetic HTTP 206 over 1 MiB immutable Cache Storage slices for `/local-media/*`.
+ * - Caches authenticated cover art under `/api/v1/artwork/*` in a separate artwork cache.
+ * - Strictly separates app-shell cache (`localify-shell-v1`) from music/artwork caches so
+ *   app updates never wipe downloaded songs.
+ * - Does NOT precache `/index.html` (Cloudflare Static Assets 307-redirects `/index.html` -> `/`).
+ */
+import {
+  ARTWORK_CACHE_NAME,
+  MEDIA_CACHE_NAME,
+  SHELL_CACHE_NAME,
+  SLICE_SIZE,
+  VIRTUAL_MEDIA_PREFIX,
+  createSliceEngine,
+} from './vendor/media-cache/index.js';
+
+const SHELL_ASSETS = [
+  '/',
+  '/styles.css',
+  '/app.js',
+  '/manifest.webmanifest',
+  '/icon.svg',
+  '/vendor/media-cache/index.js',
+  '/vendor/media-cache/download-manager.js',
+  '/vendor/player/index.js',
+  '/vendor/player/autoplay.js',
+  '/vendor/player/sleep-timer.js',
+  '/vendor/player/media-session.js',
+];
+
+const ARTWORK_PREFIX = '/api/v1/artwork/';
+const eventBuffer = [];
+const MAX_EVENTS = 120;
+
+function broadcast(payload) {
+  self.clients
+    .matchAll({ type: 'window', includeUncontrolled: false })
+    .then((clients) => {
+      for (const client of clients) {
+        client.postMessage(payload);
+      }
+    })
+    .catch(() => {});
+}
+
+function pushEvent(evt) {
+  eventBuffer.push(evt);
+  if (eventBuffer.length > MAX_EVENTS) eventBuffer.shift();
+  broadcast({ type: 'LOCALIFY_SW_EVENT', event: evt });
+}
+
+const engine = createSliceEngine({
+  openCache: () => caches.open(MEDIA_CACHE_NAME),
+  sliceSize: SLICE_SIZE,
+  resolveUpstreamUrl: (mediaId) => `/api/v1/media/${encodeURIComponent(mediaId)}`,
+  enableStreamingTee: true,
+  onEvent: pushEvent,
+});
+
+self.addEventListener('install', (event) => {
+  event.waitUntil(
+    (async () => {
+      const cache = await caches.open(SHELL_CACHE_NAME);
+      await cache.addAll(SHELL_ASSETS).catch(() => {});
+      await self.skipWaiting();
+    })(),
+  );
+});
+
+self.addEventListener('activate', (event) => {
+  event.waitUntil(
+    (async () => {
+      // Never delete MEDIA_CACHE_NAME or ARTWORK_CACHE_NAME on SW update!
+      const keys = await caches.keys();
+      await Promise.all(
+        keys
+          .filter((k) => k.startsWith('localify-shell-') && k !== SHELL_CACHE_NAME)
+          .map((k) => caches.delete(k)),
+      );
+      await self.clients.claim();
+    })(),
+  );
+});
+
+async function handleArtworkRequest(request) {
+  const cache = await caches.open(ARTWORK_CACHE_NAME);
+  const cached = await cache.match(request);
+  if (cached) return cached;
+
+  try {
+    const network = await fetch(request, { credentials: 'same-origin' });
+    if (network.ok && network.status === 200) {
+      await cache.put(request, network.clone());
+    }
+    return network;
+  } catch {
+    return new Response('Artwork unavailable offline', { status: 503 });
+  }
+}
+
+async function handleShellRequest(request) {
+  const url = new URL(request.url);
+  const cacheKey = url.pathname === '/' ? '/' : request;
+  try {
+    const network = await fetch(request);
+    if (network.ok && network.status === 200) {
+      const cache = await caches.open(SHELL_CACHE_NAME);
+      cache.put(cacheKey, network.clone()).catch(() => {});
+    }
+    return network;
+  } catch {
+    const cached = await caches.match(cacheKey, { cacheName: SHELL_CACHE_NAME });
+    return cached || new Response('Offline', { status: 503 });
+  }
+}
+
+self.addEventListener('fetch', (event) => {
+  const { request } = event;
+  const method = request.method.toUpperCase();
+  if (method !== 'GET' && method !== 'HEAD') return;
+
+  const url = new URL(request.url);
+  if (url.origin !== self.location.origin) return;
+
+  // Virtual media paths -> synthetic HTTP 206 over 1 MiB Cache Storage slices
+  if (url.pathname.startsWith(VIRTUAL_MEDIA_PREFIX)) {
+    event.respondWith(engine.handleMediaRequest(request));
+    return;
+  }
+
+  // Private cover art -> separate persistent artwork cache
+  if (url.pathname.startsWith(ARTWORK_PREFIX) && method === 'GET') {
+    event.respondWith(handleArtworkRequest(request));
+    return;
+  }
+
+  // App shell (network-first with offline cache fallback; never caches /api/v1/*)
+  if (SHELL_ASSETS.includes(url.pathname) && method === 'GET') {
+    event.respondWith(handleShellRequest(request));
+  }
+});
+
+self.addEventListener('message', (event) => {
+  const msg = event.data || {};
+  const port = event.ports?.[0];
+  const reply = (payload) => {
+    if (port) port.postMessage(payload);
+    else if (event.source) event.source.postMessage(payload);
+  };
+
+  event.waitUntil(
+    (async () => {
+      try {
+        switch (msg.type) {
+          case 'SKIP_WAITING':
+            await self.skipWaiting();
+            reply({ ok: true });
+            break;
+          case 'GET_STATS':
+            reply({ ok: true, stats: engine.getStats(), events: eventBuffer.slice(-40) });
+            break;
+          case 'RESET_STATS':
+            engine.resetStats();
+            eventBuffer.length = 0;
+            reply({ ok: true, stats: engine.getStats() });
+            break;
+          case 'SET_OFFLINE_ONLY': {
+            const offlineOnly = engine.setOfflineOnly(msg.value);
+            reply({ ok: true, offlineOnly });
+            break;
+          }
+          case 'GET_TRACK_STATUS': {
+            const status = await engine.getCachedSliceIndexes(msg.libraryId, msg.mediaId);
+            reply({ ok: true, status });
+            break;
+          }
+          case 'LIST_CACHED_MEDIA': {
+            const items = await engine.listCachedMedia(msg.libraryId);
+            reply({ ok: true, items });
+            break;
+          }
+          case 'PREFETCH_TRACK': {
+            const result = await engine.prefetchTrack({
+              libraryId: msg.libraryId,
+              mediaId: msg.mediaId,
+              upstreamUrl: msg.upstreamUrl,
+              maxSlices: msg.maxSlices ?? Infinity,
+              onProgress: (p) => broadcast({ type: 'LOCALIFY_DOWNLOAD_PROGRESS', progress: p }),
+            });
+            reply({ ok: true, result });
+            break;
+          }
+          case 'CLEAR_MEDIA_CACHE': {
+            const result = await engine.clearMediaCache(msg.mediaId || null);
+            reply({ ok: true, result });
+            break;
+          }
+          case 'CLEAR_ARTWORK_CACHE': {
+            const deleted = await caches.delete(ARTWORK_CACHE_NAME);
+            reply({ ok: true, deleted });
+            break;
+          }
+          case 'ASSEMBLE_BLOB': {
+            const data = await engine.assembleCachedTrack(msg.libraryId, msg.mediaId);
+            if (!data) {
+              reply({ ok: false, error: 'Track not fully cached' });
+            } else {
+              const blob = new Blob(data.blobParts, { type: data.contentType });
+              reply({ ok: true, blob, totalBytes: data.totalBytes });
+            }
+            break;
+          }
+          default:
+            reply({ ok: false, error: `Unknown message type: ${msg.type}` });
+        }
+      } catch (err) {
+        reply({ ok: false, error: err?.message || String(err) });
+      }
+    })(),
+  );
+});

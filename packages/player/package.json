@@ -1,0 +1,12 @@
+{
+  "name": "@localify/player",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./autoplay": "./autoplay.js",
+    "./sleep-timer": "./sleep-timer.js",
+    "./media-session": "./media-session.js"
+  }
+}

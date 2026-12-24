@@ -8,11 +8,15 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { syncWebVendor } from './sync-web-vendor.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '..');
-const PUBLIC_DIR = path.join(ROOT_DIR, 'apps', 'worker', 'public');
+const PUBLIC_DIR = path.join(ROOT_DIR, 'apps', 'web', 'public');
 const CF_API = 'https://api.cloudflare.com/client/v4';
+
+const syncedCount = syncWebVendor();
+console.log(`Synced ${syncedCount} browser ES module(s) into apps/web/public/vendor/.`);
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
