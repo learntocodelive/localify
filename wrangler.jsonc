@@ -1,0 +1,29 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "localify",
+  "main": "apps/worker/src/index.js",
+  "compatibility_date": "2026-12-01",
+  "assets": {
+    "directory": "./apps/worker/public",
+    "binding": "ASSETS"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "localify-db",
+      "database_id": "04135b65-b934-4582-834f-80cb6f81173b",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "vars": {
+    "INSTANCE_NAME": "localify",
+    "STORAGE_PROFILE": "b2",
+    "STORAGE_HARD_CAP_MIB": "5000",
+    "MONTHLY_WRITE_LIMIT": "100000",
+    "MONTHLY_READ_LIMIT": "2000000",
+    "MONTHLY_EGRESS_LIMIT_MIB": "15000",
+    "B2_BUCKET": "localify-media",
+    "B2_ENDPOINT": "s3.eu-central-003.backblazeb2.com",
+    "B2_REGION": "eu-central-003"
+  }
+}
