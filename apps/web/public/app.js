@@ -48,6 +48,20 @@ let editingTrackId = null;
 let addToPlaylistTrackId = null;
 let replicaVisibleRows = []; // [{ track, item? }]
 let currentConflicts = [];
+let pendingPairCode = new URLSearchParams(window.location.search).get('pair')?.trim() || null;
+let activePairing = null;
+
+const SENSITIVE_SCOPE_SET = new Set(['media:read', 'tracks:delete', 'playlists:delete', 'admin']);
+const SCOPE_DESCRIPTIONS = Object.freeze({
+  'library:read': 'Read tracks, playlists, and sync feed.',
+  'media:read': 'Download private audio & artwork bytes from storage.',
+  'tracks:upload': 'Upload and import new audio tracks.',
+  'tracks:write': 'Edit track metadata (title, artist, moods, BPM, etc.).',
+  'tracks:delete': 'Soft-delete tracks and queue media garbage collection.',
+  'playlists:write': 'Create, edit, and reorder playlists.',
+  'playlists:delete': 'Delete entire playlists.',
+  admin: 'Full owner administration, usage, pairing, and device revocation.',
+});
 
 const settings = loadSettings();
 
@@ -176,17 +190,6 @@ function loadSettings() {
 function saveSettings() {
   try {
     localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
-  } catch {
-    // ignore
-  }
-}
-
-function cacheLibrarySnapshot() {
-  try {
-    localStorage.setItem(
-      CACHE_KEY_PREFIX,
-      JSON.stringify({ libraryId, tracks, playlists, playlistItems, savedAt: Date.now() }),
-    );
   } catch {
     // ignore
   }
@@ -1436,6 +1439,12 @@ async function bootstrapSession() {
     sessionInfo = null;
     $('app-view').hidden = true;
     $('login-view').hidden = false;
+    if (pendingPairCode) {
+      const loginMsg = $('login-msg');
+      loginMsg.textContent = 'Sign in to review and approve your pending agent pairing request.';
+      loginMsg.className = 'inline-msg';
+      loginMsg.hidden = false;
+    }
     return;
   }
   csrfToken = sess.data.csrfToken;
@@ -1450,6 +1459,21 @@ async function bootstrapSession() {
   await triggerSync();
   loadAccount().catch(() => {});
   updateStorageSummary();
+
+  if (pendingPairCode) {
+    const code = pendingPairCode;
+    pendingPairCode = null;
+    try {
+      const cleanUrl = new URL(window.location.href);
+      cleanUrl.searchParams.delete('pair');
+      window.history.replaceState({}, '', `${cleanUrl.pathname}${cleanUrl.search}${cleanUrl.hash}`);
+    } catch {
+      // ignore history errors
+    }
+    switchTab('account');
+    $('pair-code-input').value = formatPairCodeInput(code);
+    await lookupPairingCode(code);
+  }
 }
 
 // ── UI Event Wiring ───────────────────────────────────────────────────────────
@@ -1720,6 +1744,159 @@ $('request-persist-btn').addEventListener('click', async () => {
 $('refresh-stats-btn').addEventListener('click', () => refreshSwStats());
 
 // Account controls
+function formatPairCodeInput(raw) {
+  const cleaned = String(raw || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
+  if (cleaned.length > 4) return `${cleaned.slice(0, 4)}-${cleaned.slice(4)}`;
+  return cleaned;
+}
+
+function setPairMsg(text, kind = '') {
+  const el = $('pair-msg');
+  if (!text) {
+    el.hidden = true;
+    el.textContent = '';
+    return;
+  }
+  el.textContent = text;
+  el.className = `inline-msg${kind ? ` ${kind}` : ''}`;
+  el.hidden = false;
+}
+
+function renderPairingPreview(pairing) {
+  activePairing = pairing;
+  const preview = $('pair-preview');
+  if (!pairing) {
+    preview.hidden = true;
+    $('pair-scopes-list').replaceChildren();
+    return;
+  }
+
+  $('pair-device-name').textContent = pairing.deviceName || 'Agent CLI';
+  $('pair-preview-code').textContent = pairing.userCode || '';
+  const secsLeft = Math.max(0, Math.round((Number(pairing.expiresAt) - Date.now()) / 1000));
+  const mins = Math.floor(secsLeft / 60);
+  const secs = secsLeft % 60;
+  $('pair-expires').textContent = secsLeft > 0
+    ? `Expires in ${mins}:${String(secs).padStart(2, '0')} (${new Date(pairing.expiresAt).toLocaleTimeString()})`
+    : 'Expired';
+
+  const scopesEl = $('pair-scopes-list');
+  const frag = document.createDocumentFragment();
+  const requested = Array.isArray(pairing.requestedScopes) ? pairing.requestedScopes : [];
+  for (const scope of requested) {
+    const isSensitive = SENSITIVE_SCOPE_SET.has(scope);
+    const label = document.createElement('label');
+    label.className = `pair-scope-row${isSensitive ? ' sensitive' : ''}`;
+
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.value = scope;
+    cb.dataset.scope = scope;
+    // Least privilege: sensitive scopes are ALWAYS unchecked by default
+    cb.checked = !isSensitive;
+
+    const meta = document.createElement('div');
+    meta.className = 'pair-scope-meta';
+
+    const head = document.createElement('div');
+    head.className = 'pair-scope-head';
+
+    const name = document.createElement('span');
+    name.className = 'mono small';
+    name.textContent = scope;
+    head.appendChild(name);
+
+    if (isSensitive) {
+      const caution = document.createElement('span');
+      caution.className = 'pair-caution';
+      caution.textContent = 'Sensitive · Caution';
+      head.appendChild(caution);
+    }
+
+    const desc = document.createElement('div');
+    desc.className = 'muted small';
+    desc.textContent = SCOPE_DESCRIPTIONS[scope] || 'Requested permission scope.';
+
+    meta.append(head, desc);
+    label.append(cb, meta);
+    frag.appendChild(label);
+  }
+  scopesEl.replaceChildren(frag);
+  preview.hidden = false;
+}
+
+async function lookupPairingCode(rawCode) {
+  const formatted = formatPairCodeInput(rawCode);
+  $('pair-code-input').value = formatted;
+  renderPairingPreview(null);
+  if (!formatted) {
+    setPairMsg('Enter the 8-character pairing code (XXXX-XXXX).', 'err');
+    return;
+  }
+  setPairMsg('Looking up pairing code…');
+  $('pair-lookup-btn').disabled = true;
+  const res = await api(`/pairings/lookup?code=${encodeURIComponent(formatted)}`);
+  $('pair-lookup-btn').disabled = false;
+
+  if (!res.ok) {
+    setPairMsg(res.data?.error?.message || `Lookup failed (HTTP ${res.status}).`, 'err');
+    return;
+  }
+  setPairMsg('');
+  renderPairingPreview(res.data.pairing);
+}
+
+async function submitPairingDecision(approve) {
+  if (!activePairing) return;
+  const pairingId = activePairing.id;
+  const approvedScopes = [];
+  if (approve) {
+    for (const cb of document.querySelectorAll('#pair-scopes-list input[type="checkbox"]:checked')) {
+      approvedScopes.push(cb.value);
+    }
+    if (approvedScopes.length === 0) {
+      setPairMsg('Select at least one scope to approve, or click Deny.', 'err');
+      return;
+    }
+  }
+
+  $('pair-approve-btn').disabled = true;
+  $('pair-deny-btn').disabled = true;
+  const res = await api(`/pairings/${encodeURIComponent(pairingId)}/approve`, {
+    method: 'POST',
+    body: approve ? { approve: true, approvedScopes } : { approve: false },
+  });
+  $('pair-approve-btn').disabled = false;
+  $('pair-deny-btn').disabled = false;
+
+  if (!res.ok) {
+    setPairMsg(res.data?.error?.message || `Action failed (HTTP ${res.status}).`, 'err');
+    return;
+  }
+
+  const deviceName = activePairing.deviceName || 'Agent CLI';
+  renderPairingPreview(null);
+  $('pair-code-input').value = '';
+  if (approve) {
+    setPairMsg(
+      `Approved "${deviceName}" with ${approvedScopes.length} scope(s): ${approvedScopes.join(', ')}. The CLI can now finish pairing.`,
+      'ok',
+    );
+    showToast(`Approved "${deviceName}".`);
+  } else {
+    setPairMsg(`Denied pairing request for "${deviceName}".`);
+    showToast(`Denied "${deviceName}".`);
+  }
+  await loadAccount();
+}
+
+$('pair-lookup-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  await lookupPairingCode($('pair-code-input').value);
+});
+$('pair-approve-btn').addEventListener('click', () => submitPairingDecision(true));
+$('pair-deny-btn').addEventListener('click', () => submitPairingDecision(false));
+
 $('refresh-account-btn').addEventListener('click', () => {
   loadHealth();
   loadAccount();

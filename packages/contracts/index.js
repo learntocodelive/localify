@@ -24,8 +24,11 @@ export const TOMBSTONE_RETENTION_DAYS = 90;
 export const TOMBSTONE_RETENTION_MS = TOMBSTONE_RETENTION_DAYS * 24 * 60 * 60 * 1000;
 export const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 days
 export const SESSION_TTL_MS = SESSION_TTL_SECONDS * 1000;
+export const AGENT_TOKEN_TTL_DAYS = 90;
+export const AGENT_TOKEN_TTL_MS = AGENT_TOKEN_TTL_DAYS * 24 * 60 * 60 * 1000;
 export const UPLOAD_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 export const PAIRING_TTL_MS = 5 * 60 * 1000; // 5 minutes
+export const USER_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // 32 unambiguous chars (no 0/1/I/O)
 
 export const SESSION_COOKIE_NAME = '__Host-session';
 export const DEV_SESSION_COOKIE_NAME = 'localify_session';
@@ -58,6 +61,13 @@ export const DEFAULT_AGENT_SCOPES = Object.freeze([
   SCOPES.TRACKS_UPLOAD,
   SCOPES.TRACKS_WRITE,
   SCOPES.PLAYLISTS_WRITE,
+]);
+
+export const SENSITIVE_SCOPES = Object.freeze([
+  SCOPES.MEDIA_READ,
+  SCOPES.TRACKS_DELETE,
+  SCOPES.PLAYLISTS_DELETE,
+  SCOPES.ADMIN,
 ]);
 
 export const ALL_VALID_SCOPES = new Set(Object.values(SCOPES));
@@ -711,4 +721,104 @@ export function canonicalizeYouTubeUrl(input) {
       ? `https://music.youtube.com/watch?v=${videoId}`
       : `https://www.youtube.com/watch?v=${videoId}`,
   };
+}
+
+// ── Milestone 5: Agent Device Pairing contracts ───────────────────────────────
+
+const USER_CODE_RE = new RegExp(`^[${USER_CODE_ALPHABET}]{8}$`);
+
+/**
+ * Normalizes a pairing user code by stripping spaces/hyphens and uppercasing.
+ * Returns '' if the code is not exactly 8 characters from USER_CODE_ALPHABET.
+ */
+export function normalizeUserCode(input) {
+  if (typeof input !== 'string') return '';
+  const cleaned = input.trim().toUpperCase().replace(/[\s-]+/g, '');
+  return USER_CODE_RE.test(cleaned) ? cleaned : '';
+}
+
+/**
+ * Formats a valid 8-character pairing user code as `XXXX-XXXX`.
+ * Returns '' if the input is not a valid pairing code.
+ */
+export function formatUserCode(input) {
+  const norm = normalizeUserCode(input);
+  return norm ? `${norm.slice(0, 4)}-${norm.slice(4)}` : '';
+}
+
+/**
+ * Validates POST /api/v1/pairings payload.
+ */
+export function validateCreatePairingPayload(data) {
+  if (data === undefined || data === null) {
+    return {
+      ok: true,
+      value: { deviceName: 'Agent CLI', requestedScopes: [...DEFAULT_AGENT_SCOPES] },
+    };
+  }
+  if (typeof data !== 'object' || Array.isArray(data)) {
+    return { ok: false, error: 'Request body must be a JSON object.' };
+  }
+  const rawName = data.deviceName === undefined || data.deviceName === null ? 'Agent CLI' : data.deviceName;
+  if (typeof rawName !== 'string') {
+    return { ok: false, error: 'deviceName must be a string.' };
+  }
+  const deviceName = rawName.trim().slice(0, 80) || 'Agent CLI';
+
+  let requestedScopes = [...DEFAULT_AGENT_SCOPES];
+  if (data.requestedScopes !== undefined && data.requestedScopes !== null) {
+    if (!Array.isArray(data.requestedScopes) || data.requestedScopes.length === 0) {
+      return { ok: false, error: 'requestedScopes must be a non-empty array of valid scopes.' };
+    }
+    const dedup = new Set();
+    for (const s of data.requestedScopes) {
+      if (typeof s !== 'string' || !ALL_VALID_SCOPES.has(s.trim())) {
+        return { ok: false, error: `Invalid scope requested: ${String(s)}` };
+      }
+      dedup.add(s.trim());
+    }
+    requestedScopes = [...dedup];
+  }
+
+  return { ok: true, value: { deviceName, requestedScopes } };
+}
+
+/**
+ * Validates POST /api/v1/pairings/:id/approve payload.
+ */
+export function validateApprovePairingPayload(data) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    return { ok: false, error: 'Request body must be a JSON object.' };
+  }
+  if (typeof data.approve !== 'boolean') {
+    return { ok: false, error: '"approve" must be a boolean.' };
+  }
+  if (!data.approve) {
+    return { ok: true, value: { approve: false, approvedScopes: [] } };
+  }
+  if (!Array.isArray(data.approvedScopes) || data.approvedScopes.length === 0) {
+    return { ok: false, error: 'approvedScopes must be a non-empty array when approving.' };
+  }
+  const dedup = new Set();
+  for (const s of data.approvedScopes) {
+    if (typeof s !== 'string' || !ALL_VALID_SCOPES.has(s.trim())) {
+      return { ok: false, error: `Invalid scope: ${String(s)}` };
+    }
+    dedup.add(s.trim());
+  }
+  return { ok: true, value: { approve: true, approvedScopes: [...dedup] } };
+}
+
+/**
+ * Validates POST /api/v1/pairings/:id/exchange payload.
+ */
+export function validateExchangePairingPayload(data) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    return { ok: false, error: 'Request body must be a JSON object.' };
+  }
+  const deviceSecret = typeof data.deviceSecret === 'string' ? data.deviceSecret.trim() : '';
+  if (deviceSecret.length < 24 || deviceSecret.length > 256) {
+    return { ok: false, error: 'Invalid deviceSecret format.' };
+  }
+  return { ok: true, value: { deviceSecret } };
 }

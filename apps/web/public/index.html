@@ -208,6 +208,46 @@
             <div id="usage-grid" class="stats-grid"></div>
           </div>
 
+          <div class="card" id="pair-agent-card">
+            <h2>Pair Agent / CLI</h2>
+            <p class="muted small" style="margin: 0 0 10px;">
+              Enter the 8-character code displayed by <span class="mono">music-cli pair</span> to review and approve access.
+            </p>
+            <form id="pair-lookup-form" class="row" style="margin-bottom: 10px;">
+              <input
+                id="pair-code-input"
+                class="input mono"
+                type="text"
+                maxlength="12"
+                placeholder="XXXX-XXXX"
+                autocomplete="off"
+                autocapitalize="characters"
+                spellcheck="false"
+                aria-label="Pairing code"
+                style="width: 170px; text-transform: uppercase; letter-spacing: 0.08em;"
+              />
+              <button id="pair-lookup-btn" class="btn primary" type="submit">Look Up Code</button>
+            </form>
+            <div id="pair-msg" class="inline-msg" hidden></div>
+            <div id="pair-preview" class="pair-preview" hidden>
+              <div class="row between">
+                <div>
+                  <strong id="pair-device-name"></strong>
+                  <div id="pair-expires" class="muted small"></div>
+                </div>
+                <span id="pair-preview-code" class="pill accent mono"></span>
+              </div>
+              <div class="small muted" style="margin-top: 4px;">
+                Select scopes to grant. Sensitive scopes are unchecked by default.
+              </div>
+              <div id="pair-scopes-list" class="pair-scopes"></div>
+              <div class="row" style="margin-top: 6px;">
+                <button id="pair-approve-btn" class="btn primary" type="button">Approve</button>
+                <button id="pair-deny-btn" class="btn danger" type="button">Deny</button>
+              </div>
+            </div>
+          </div>
+
           <div class="card">
             <div class="row between" style="margin-bottom: 6px;">
               <h2>Active Devices &amp; Tokens</h2>

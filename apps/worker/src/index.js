@@ -52,6 +52,12 @@ import {
   handlePatchPlaylistItem,
   hydrateSyncEntities,
 } from './sync.js';
+import {
+  handleApprovePairing,
+  handleCreatePairing,
+  handleExchangePairing,
+  handleLookupPairing,
+} from './pairing.js';
 
 const SECURITY_HEADERS = Object.freeze({
   'x-content-type-options': 'nosniff',
@@ -206,7 +212,7 @@ async function handleHealth(env) {
   return jsonOk({
     ok: dbOk && storage.configured,
     version: 'v1',
-    milestone: 4,
+    milestone: 5,
     instanceName: env.INSTANCE_NAME || 'localify',
     dbOk,
     storageProfile: storage.profile,
@@ -589,6 +595,42 @@ export async function handleRequest(request, env) {
       if (sub === '/devices' && method === 'GET') return await handleListDevices(request, env);
       const devMatch = sub.match(/^\/devices\/([^/]+)$/);
       if (devMatch && method === 'DELETE') return await handleRevokeDevice(request, env, devMatch[1]);
+
+      // ── Milestone 5: Agent Device Pairing ────────────────────────────────
+      if (sub === '/pairings' && method === 'POST') {
+        const parsed = await readJsonBody(request);
+        if (!parsed.ok) return parsed.response;
+        return await handleCreatePairing(request, env, parsed.data);
+      }
+
+      if (sub === '/pairings/lookup' && method === 'GET') {
+        const actor = await authenticate(request, env);
+        const denied = requireScope(actor, SCOPES.ADMIN);
+        if (denied) return denied;
+        if (actor.kind !== 'session') {
+          return jsonError(ERROR_CODES.FORBIDDEN, 'Owner browser session required.', 403);
+        }
+        return await handleLookupPairing(env, url);
+      }
+
+      const pairApproveMatch = sub.match(/^\/pairings\/([^/]+)\/approve$/);
+      if (pairApproveMatch && method === 'POST') {
+        const { actor, error } = await requireSessionAndCsrf(request, env, SCOPES.ADMIN);
+        if (error) return error;
+        if (actor.kind !== 'session') {
+          return jsonError(ERROR_CODES.FORBIDDEN, 'Owner browser session required.', 403);
+        }
+        const parsed = await readJsonBody(request);
+        if (!parsed.ok) return parsed.response;
+        return await handleApprovePairing(env, pairApproveMatch[1], parsed.data);
+      }
+
+      const pairExchangeMatch = sub.match(/^\/pairings\/([^/]+)\/exchange$/);
+      if (pairExchangeMatch && method === 'POST') {
+        const parsed = await readJsonBody(request);
+        if (!parsed.ok) return parsed.response;
+        return await handleExchangePairing(env, pairExchangeMatch[1], parsed.data);
+      }
 
       if (sub === '/usage' && method === 'GET') return await handleUsage(request, env);
       if (sub === '/library' && method === 'GET') return await handleLibrary(request, env, url);

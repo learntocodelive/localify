@@ -1,0 +1,13 @@
+{
+  "name": "@localify/cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-dependency CLI client for Localify agent pairing, ingestion, search, playlists, and export.",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "music-cli": "./src/index.js"
+  }
+}
