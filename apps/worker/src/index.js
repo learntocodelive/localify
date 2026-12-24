@@ -29,6 +29,19 @@ import {
 } from '../../../packages/auth/index.js';
 import { createStorageAdapter } from '../../../packages/storage/index.js';
 import { getQuotaConfig, getUsageSnapshot, recordUsage } from './usage.js';
+import {
+  handleAbortUpload,
+  handleCommitUpload,
+  handleCreatePlaylist,
+  handleCreateUpload,
+  handleDeleteTrack,
+  handleGetTrack,
+  handleListPlaylists,
+  handlePatchTrack,
+  handleUploadArtwork,
+  handleUploadAudio,
+  runGarbageCollection,
+} from './ingestion.js';
 
 const SECURITY_HEADERS = Object.freeze({
   'x-content-type-options': 'nosniff',
@@ -574,6 +587,90 @@ export async function handleRequest(request, env) {
       const artMatch = sub.match(/^\/artwork\/([^/]+)$/);
       if (artMatch && (method === 'GET' || method === 'HEAD')) {
         return await handleGetArtwork(request, env, artMatch[1]);
+      }
+
+      // ── Milestone 2: Upload lifecycle, Track/Playlist CRUD, GC ───────────
+      if (sub === '/uploads' && method === 'POST') {
+        const { actor, error } = await requireSessionAndCsrf(request, env, SCOPES.TRACKS_UPLOAD);
+        if (error) return error;
+        const parsed = await readJsonBody(request);
+        if (!parsed.ok) return parsed.response;
+        return await handleCreateUpload(request, env, actor, parsed.data);
+      }
+
+      const upAudioMatch = sub.match(/^\/uploads\/([^/]+)\/audio$/);
+      if (upAudioMatch && method === 'PUT') {
+        const { actor, error } = await requireSessionAndCsrf(request, env, SCOPES.TRACKS_UPLOAD);
+        if (error) return error;
+        return await handleUploadAudio(request, env, actor, upAudioMatch[1]);
+      }
+
+      const upArtMatch = sub.match(/^\/uploads\/([^/]+)\/artwork$/);
+      if (upArtMatch && method === 'PUT') {
+        const { actor, error } = await requireSessionAndCsrf(request, env, SCOPES.TRACKS_UPLOAD);
+        if (error) return error;
+        return await handleUploadArtwork(request, env, actor, upArtMatch[1]);
+      }
+
+      const upCommitMatch = sub.match(/^\/uploads\/([^/]+)\/commit$/);
+      if (upCommitMatch && method === 'POST') {
+        const { actor, error } = await requireSessionAndCsrf(request, env, SCOPES.TRACKS_UPLOAD);
+        if (error) return error;
+        const parsed = await readJsonBody(request);
+        if (!parsed.ok) return parsed.response;
+        return await handleCommitUpload(request, env, actor, upCommitMatch[1], parsed.data);
+      }
+
+      const upDelMatch = sub.match(/^\/uploads\/([^/]+)$/);
+      if (upDelMatch && method === 'DELETE') {
+        const { actor, error } = await requireSessionAndCsrf(request, env, SCOPES.TRACKS_UPLOAD);
+        if (error) return error;
+        return await handleAbortUpload(env, actor, upDelMatch[1]);
+      }
+
+      const trackMatch = sub.match(/^\/tracks\/([^/]+)$/);
+      if (trackMatch) {
+        if (method === 'GET') {
+          const actor = await authenticate(request, env);
+          const denied = requireScope(actor, SCOPES.LIBRARY_READ);
+          if (denied) return denied;
+          return await handleGetTrack(env, trackMatch[1]);
+        }
+        if (method === 'PATCH') {
+          const { error } = await requireSessionAndCsrf(request, env, SCOPES.TRACKS_WRITE);
+          if (error) return error;
+          const parsed = await readJsonBody(request);
+          if (!parsed.ok) return parsed.response;
+          return await handlePatchTrack(env, trackMatch[1], parsed.data);
+        }
+        if (method === 'DELETE') {
+          const { error } = await requireSessionAndCsrf(request, env, SCOPES.TRACKS_DELETE);
+          if (error) return error;
+          return await handleDeleteTrack(env, trackMatch[1]);
+        }
+      }
+
+      if (sub === '/playlists') {
+        if (method === 'GET') {
+          const actor = await authenticate(request, env);
+          const denied = requireScope(actor, SCOPES.LIBRARY_READ);
+          if (denied) return denied;
+          return await handleListPlaylists(env);
+        }
+        if (method === 'POST') {
+          const { error } = await requireSessionAndCsrf(request, env, SCOPES.PLAYLISTS_WRITE);
+          if (error) return error;
+          const parsed = await readJsonBody(request);
+          if (!parsed.ok) return parsed.response;
+          return await handleCreatePlaylist(env, parsed.data);
+        }
+      }
+
+      if (sub === '/admin/gc' && method === 'POST') {
+        const { error } = await requireSessionAndCsrf(request, env, SCOPES.ADMIN);
+        if (error) return error;
+        const result = await runGarbageCollection(env);
+        return jsonOk(result, result.ok ? 200 : 503);
       }
 
       return jsonError(ERROR_CODES.NOT_FOUND, `Unknown API route: ${method} ${pathname}`, 404);

@@ -30,6 +30,7 @@ const MIME = {
 const WORKER_MODULES = [
   'apps/worker/src/index.js',
   'apps/worker/src/usage.js',
+  'apps/worker/src/ingestion.js',
   'packages/contracts/index.js',
   'packages/auth/index.js',
   'packages/storage/index.js',

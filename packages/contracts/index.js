@@ -9,6 +9,8 @@ export const API_PREFIX = '/api/v1';
 
 // Capacity & timing constants from the finalized v1 spec
 export const MAX_TRACK_BYTES = 25 * 1024 * 1024; // 25 MiB hard track limit
+export const MAX_ARTWORK_BYTES = 2 * 1024 * 1024; // 2 MiB hard cover art limit
+export const MAX_SOURCE_DOWNLOAD_BYTES = 100 * 1024 * 1024; // 100 MiB pre-transcode cap
 export const SLICE_SIZE_BYTES = 1024 * 1024; // 1 MiB audio cache slices
 export const DEFAULT_STORAGE_HARD_CAP_MIB = 9000;
 export const STORAGE_WARN_RATIO = 0.8;
@@ -204,4 +206,284 @@ export function parseRangeHeader(header, totalBytes) {
   const rawEnd = Number.parseInt(m[2], 10);
   if (!Number.isFinite(rawEnd) || rawEnd < start) return { kind: 'unsatisfiable' };
   return { kind: 'partial', start, end: Math.min(rawEnd, totalBytes - 1) };
+}
+
+// ── Milestone 2: Ingestion & CRUD validators ──────────────────────────────────
+
+export const ALLOWED_AUDIO_MIMES = new Set([
+  'audio/mp4',
+  'audio/m4a',
+  'audio/x-m4a',
+  'audio/aac',
+  'audio/mpeg',
+]);
+
+export const ALLOWED_ARTWORK_MIMES = new Set(['image/webp']);
+
+export const SUPPORTED_AUDIO_EXTENSIONS = new Set([
+  '.m4a',
+  '.mp3',
+  '.wav',
+  '.flac',
+  '.ogg',
+  '.opus',
+  '.aac',
+  '.webm',
+  '.mp4',
+]);
+
+export function normalizeTextKey(value) {
+  if (typeof value !== 'string') return '';
+  return value.trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+function cleanOptString(value, maxLen = 200) {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed ? trimmed.slice(0, maxLen) : null;
+}
+
+function cleanOptNumber(value, min, max) {
+  if (value === undefined || value === null || value === '') return null;
+  const n = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(n) || n < min || n > max) return undefined;
+  return n;
+}
+
+/**
+ * Validates WebP container header (`RIFF` <size> `WEBP`).
+ */
+export function isValidWebpHeader(bytes) {
+  const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  if (view.byteLength < 12) return false;
+  return (
+    view[0] === 0x52 && // R
+    view[1] === 0x49 && // I
+    view[2] === 0x46 && // F
+    view[3] === 0x46 && // F
+    view[8] === 0x57 && // W
+    view[9] === 0x45 && // E
+    view[10] === 0x42 && // B
+    view[11] === 0x50 // P
+  );
+}
+
+/**
+ * Validates POST /api/v1/uploads payload.
+ */
+export function validateCreateUploadPayload(data) {
+  if (!data || typeof data !== 'object') {
+    return { ok: false, error: 'Request body must be a JSON object.' };
+  }
+  const sha256 = typeof data.sha256 === 'string' ? data.sha256.trim().toLowerCase() : '';
+  if (!isValidSha256Hex(sha256)) {
+    return { ok: false, error: 'sha256 must be a 64-character hex digest.' };
+  }
+  const bytes = Number(data.bytes);
+  if (!Number.isInteger(bytes) || bytes <= 0) {
+    return { ok: false, error: 'bytes must be a positive integer.' };
+  }
+  if (bytes > MAX_TRACK_BYTES) {
+    return {
+      ok: false,
+      tooLarge: true,
+      error: `Track exceeds v1 limit of ${MAX_TRACK_BYTES} bytes (25 MiB).`,
+    };
+  }
+  const idempotencyKey = cleanOptString(data.idempotencyKey, 128);
+  const title = cleanOptString(data.title, 200);
+  const artist = cleanOptString(data.artist, 200);
+  const durationMs = cleanOptNumber(data.durationMs, 0, 24 * 60 * 60 * 1000);
+  const sourceProvider = cleanOptString(data.sourceProvider, 64);
+  const sourceId = cleanOptString(data.sourceId, 200);
+  const mime = cleanOptString(data.mime, 64) || 'audio/mp4';
+  const codec = cleanOptString(data.codec, 64) || 'aac';
+
+  if (durationMs === undefined) {
+    return { ok: false, error: 'durationMs must be a non-negative number.' };
+  }
+  if (!ALLOWED_AUDIO_MIMES.has(mime.toLowerCase())) {
+    return { ok: false, error: `Unsupported audio MIME type: ${mime}` };
+  }
+
+  return {
+    ok: true,
+    value: {
+      sha256,
+      bytes,
+      idempotencyKey,
+      title,
+      artist,
+      durationMs: durationMs === null ? null : Math.round(durationMs),
+      sourceProvider,
+      sourceId,
+      mime: mime.toLowerCase(),
+      codec: codec.toLowerCase(),
+    },
+  };
+}
+
+/**
+ * Validates POST /api/v1/uploads/:id/commit payload.
+ */
+export function validateCommitUploadPayload(data) {
+  if (!data || typeof data !== 'object') {
+    return { ok: false, error: 'Request body must be a JSON object.' };
+  }
+  const title = cleanOptString(data.title, 240);
+  if (!title) {
+    return { ok: false, error: 'title is required.' };
+  }
+  const durationMs = cleanOptNumber(data.durationMs, 0, 24 * 60 * 60 * 1000);
+  if (durationMs === undefined || durationMs === null) {
+    return { ok: false, error: 'durationMs must be a non-negative integer.' };
+  }
+  const year = cleanOptNumber(data.year, 1850, 2200);
+  const bpm = cleanOptNumber(data.bpm, 1, 400);
+  const energy = cleanOptNumber(data.energy, 0, 1);
+  const loudnessLufs = cleanOptNumber(data.loudnessLufs, -70, 5);
+  const truePeakDb = cleanOptNumber(data.truePeakDb, -70, 10);
+  if (year === undefined || bpm === undefined || energy === undefined || loudnessLufs === undefined || truePeakDb === undefined) {
+    return { ok: false, error: 'One or more numeric metadata fields are out of range.' };
+  }
+
+  let moods = null;
+  if (Array.isArray(data.moods)) {
+    moods = data.moods
+      .filter((m) => typeof m === 'string' && m.trim())
+      .map((m) => m.trim().slice(0, 40))
+      .slice(0, 12);
+  }
+
+  const playlistId = cleanOptString(data.playlistId, 64);
+  if (playlistId && !isValidUuid(playlistId)) {
+    return { ok: false, error: 'playlistId must be a valid UUID.' };
+  }
+
+  const sourceUrl = cleanOptString(data.sourceUrl, 1000);
+  if (sourceUrl && !/^https?:\/\//i.test(sourceUrl)) {
+    return { ok: false, error: 'sourceUrl must start with http:// or https://.' };
+  }
+
+  return {
+    ok: true,
+    value: {
+      title,
+      artist: cleanOptString(data.artist, 240),
+      album: cleanOptString(data.album, 240),
+      albumArtist: cleanOptString(data.albumArtist, 240),
+      durationMs: Math.round(durationMs),
+      genre: cleanOptString(data.genre, 100),
+      year: year === null ? null : Math.round(year),
+      bpm,
+      energy,
+      moods,
+      loudnessLufs,
+      truePeakDb,
+      sourceProvider: cleanOptString(data.sourceProvider, 64),
+      sourceId: cleanOptString(data.sourceId, 200),
+      sourceUrl,
+      playlistId,
+    },
+  };
+}
+
+/**
+ * Validates PATCH /api/v1/tracks/:id payload (with optimistic concurrency `baseRevision`).
+ */
+export function validateTrackPatchPayload(data) {
+  if (!data || typeof data !== 'object') {
+    return { ok: false, error: 'Request body must be a JSON object.' };
+  }
+  const baseRevision = Number(data.baseRevision);
+  if (!Number.isInteger(baseRevision) || baseRevision < 1) {
+    return { ok: false, error: 'baseRevision must be a positive integer.' };
+  }
+  const patch = {};
+  for (const field of ['title', 'artist', 'album', 'albumArtist', 'genre']) {
+    if (field in data) {
+      const cleaned = cleanOptString(data[field], 240);
+      if (cleaned === undefined) return { ok: false, error: `${field} must be a string or null.` };
+      if (field === 'title' && !cleaned) return { ok: false, error: 'title cannot be empty.' };
+      patch[field] = cleaned;
+    }
+  }
+  if ('year' in data) {
+    const y = cleanOptNumber(data.year, 1850, 2200);
+    if (y === undefined) return { ok: false, error: 'year out of range.' };
+    patch.year = y === null ? null : Math.round(y);
+  }
+  if ('bpm' in data) {
+    const b = cleanOptNumber(data.bpm, 1, 400);
+    if (b === undefined) return { ok: false, error: 'bpm out of range.' };
+    patch.bpm = b;
+  }
+  if ('energy' in data) {
+    const e = cleanOptNumber(data.energy, 0, 1);
+    if (e === undefined) return { ok: false, error: 'energy out of range (0..1).' };
+    patch.energy = e;
+  }
+  if ('moods' in data) {
+    if (data.moods === null) patch.moods = null;
+    else if (Array.isArray(data.moods)) {
+      patch.moods = data.moods.filter((m) => typeof m === 'string' && m.trim()).map((m) => m.trim().slice(0, 40)).slice(0, 12);
+    } else return { ok: false, error: 'moods must be an array of strings or null.' };
+  }
+  if (Object.keys(patch).length === 0) {
+    return { ok: false, error: 'No editable fields provided.' };
+  }
+  return { ok: true, value: { baseRevision, patch } };
+}
+
+export function validateCreatePlaylistPayload(data) {
+  if (!data || typeof data !== 'object') {
+    return { ok: false, error: 'Request body must be a JSON object.' };
+  }
+  const name = cleanOptString(data.name, 120);
+  if (!name) return { ok: false, error: 'Playlist name is required.' };
+  const description = cleanOptString(data.description, 500);
+  return { ok: true, value: { name, description } };
+}
+
+/**
+ * Canonicalizes YouTube / YouTube Music URLs into `{ provider: 'youtube', sourceId, url }`.
+ * Returns null if the URL is not a recognized YouTube / YT Music link.
+ */
+export function canonicalizeYouTubeUrl(input) {
+  if (typeof input !== 'string') return null;
+  let url;
+  try {
+    url = new URL(input.trim());
+  } catch {
+    return null;
+  }
+  const host = url.hostname.toLowerCase().replace(/^www\./, '');
+  let videoId = null;
+  let provider = 'youtube';
+
+  if (host === 'music.youtube.com') {
+    provider = 'youtube_music';
+    if (url.pathname === '/watch') videoId = url.searchParams.get('v');
+  } else if (host === 'youtube.com' || host === 'm.youtube.com') {
+    if (url.pathname === '/watch') videoId = url.searchParams.get('v');
+    else {
+      const m = url.pathname.match(/^\/(?:shorts|embed|live)\/([a-zA-Z0-9_-]{6,20})/);
+      if (m) videoId = m[1];
+    }
+  } else if (host === 'youtu.be') {
+    const m = url.pathname.match(/^\/([a-zA-Z0-9_-]{6,20})/);
+    if (m) videoId = m[1];
+  } else {
+    return null;
+  }
+
+  if (!videoId || !/^[a-zA-Z0-9_-]{6,20}$/.test(videoId)) return null;
+  return {
+    provider,
+    sourceId: videoId,
+    url: provider === 'youtube_music'
+      ? `https://music.youtube.com/watch?v=${videoId}`
+      : `https://www.youtube.com/watch?v=${videoId}`,
+  };
 }
