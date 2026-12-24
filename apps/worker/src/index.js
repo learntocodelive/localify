@@ -42,6 +42,16 @@ import {
   handleUploadAudio,
   runGarbageCollection,
 } from './ingestion.js';
+import {
+  handleAddPlaylistItem,
+  handleBatchMutations,
+  handleDeletePlaylist,
+  handleDeletePlaylistItem,
+  handleGetPlaylist,
+  handlePatchPlaylist,
+  handlePatchPlaylistItem,
+  hydrateSyncEntities,
+} from './sync.js';
 
 const SECURITY_HEADERS = Object.freeze({
   'x-content-type-options': 'nosniff',
@@ -196,7 +206,7 @@ async function handleHealth(env) {
   return jsonOk({
     ok: dbOk && storage.configured,
     version: 'v1',
-    milestone: 1,
+    milestone: 4,
     instanceName: env.INSTANCE_NAME || 'localify',
     dbOk,
     storageProfile: storage.profile,
@@ -464,13 +474,18 @@ async function handleSync(request, env, url) {
 
   const changes = res?.results || [];
   const nextCursor = changes.length > 0 ? Number(changes[changes.length - 1].seq) : after;
-
-  return jsonOk({
+  const include = url.searchParams.get('include');
+  const payload = {
     after,
     nextCursor,
     hasMore: changes.length === limit,
     changes,
-  });
+  };
+  if (include === 'entities') {
+    payload.entities = await hydrateSyncEntities(env.DB, changes);
+  }
+
+  return jsonOk(payload);
 }
 
 async function handleGetMedia(request, env, mediaId) {
@@ -664,6 +679,62 @@ export async function handleRequest(request, env) {
           if (!parsed.ok) return parsed.response;
           return await handleCreatePlaylist(env, parsed.data);
         }
+      }
+
+      // ── Milestone 4: Full Playlist CRUD, Item ordering & Batch Mutations ─
+      const plItemMatch = sub.match(/^\/playlists\/([^/]+)\/items\/([^/]+)$/);
+      if (plItemMatch) {
+        if (method === 'PATCH') {
+          const { error } = await requireSessionAndCsrf(request, env, SCOPES.PLAYLISTS_WRITE);
+          if (error) return error;
+          const parsed = await readJsonBody(request);
+          if (!parsed.ok) return parsed.response;
+          return await handlePatchPlaylistItem(env, plItemMatch[1], plItemMatch[2], parsed.data);
+        }
+        if (method === 'DELETE') {
+          const { error } = await requireSessionAndCsrf(request, env, SCOPES.PLAYLISTS_WRITE);
+          if (error) return error;
+          return await handleDeletePlaylistItem(env, plItemMatch[1], plItemMatch[2]);
+        }
+      }
+
+      const plItemsMatch = sub.match(/^\/playlists\/([^/]+)\/items$/);
+      if (plItemsMatch && method === 'POST') {
+        const { error } = await requireSessionAndCsrf(request, env, SCOPES.PLAYLISTS_WRITE);
+        if (error) return error;
+        const parsed = await readJsonBody(request);
+        if (!parsed.ok) return parsed.response;
+        return await handleAddPlaylistItem(env, plItemsMatch[1], parsed.data);
+      }
+
+      const plMatch = sub.match(/^\/playlists\/([^/]+)$/);
+      if (plMatch) {
+        if (method === 'GET') {
+          const actor = await authenticate(request, env);
+          const denied = requireScope(actor, SCOPES.LIBRARY_READ);
+          if (denied) return denied;
+          return await handleGetPlaylist(env, plMatch[1]);
+        }
+        if (method === 'PATCH') {
+          const { error } = await requireSessionAndCsrf(request, env, SCOPES.PLAYLISTS_WRITE);
+          if (error) return error;
+          const parsed = await readJsonBody(request);
+          if (!parsed.ok) return parsed.response;
+          return await handlePatchPlaylist(env, plMatch[1], parsed.data);
+        }
+        if (method === 'DELETE') {
+          const { error } = await requireSessionAndCsrf(request, env, SCOPES.PLAYLISTS_DELETE);
+          if (error) return error;
+          return await handleDeletePlaylist(env, plMatch[1]);
+        }
+      }
+
+      if (sub === '/mutations' && method === 'POST') {
+        const { actor, error } = await requireSessionAndCsrf(request, env);
+        if (error) return error;
+        const parsed = await readJsonBody(request);
+        if (!parsed.ok) return parsed.response;
+        return await handleBatchMutations(env, actor, parsed.data);
       }
 
       if (sub === '/admin/gc' && method === 'POST') {

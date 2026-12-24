@@ -15,6 +15,12 @@ import {
   createMediaSessionController,
   createPlayerEngine,
 } from './vendor/player/index.js';
+import {
+  SYNC_STATES,
+  createIndexedDbSyncStore,
+  createMemorySyncStore,
+  createSyncEngine,
+} from './vendor/sync/index.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -37,8 +43,43 @@ let loadGeneration = 0;
 let isSeeking = false;
 let toastTimer = null;
 let sleepTickTimer = null;
+let editingPlaylistId = null;
+let editingTrackId = null;
+let addToPlaylistTrackId = null;
+let replicaVisibleRows = []; // [{ track, item? }]
+let currentConflicts = [];
 
 const settings = loadSettings();
+
+// ── Sync Engine & IndexedDB Replica ───────────────────────────────────────────
+function createSafeSyncStore() {
+  if (typeof indexedDB !== 'undefined') {
+    try {
+      return createIndexedDbSyncStore();
+    } catch {
+      return createMemorySyncStore();
+    }
+  }
+  return createMemorySyncStore();
+}
+
+const syncStore = createSafeSyncStore();
+const syncEngine = createSyncEngine({
+  store: syncStore,
+  baseUrl: '',
+  getAuthHeaders: (opts = {}) => {
+    const headers = {};
+    const method = (opts.method || 'GET').toUpperCase();
+    if (csrfToken && method !== 'GET' && method !== 'HEAD') {
+      headers['x-csrf-token'] = csrfToken;
+    }
+    return headers;
+  },
+  isOnline: () => navigator.onLine !== false,
+  onChange: (snap) => {
+    renderSyncStatus(snap);
+  },
+});
 
 const audio = $('audio-el');
 
@@ -508,23 +549,120 @@ document.addEventListener('visibilitychange', () => {
 });
 
 // ── Rendering ─────────────────────────────────────────────────────────────────
-function filteredTracks() {
-  let list = tracks;
-  if (activePlaylistId) {
-    const orderedIds = playlistItems
-      .filter((pi) => pi.playlist_id === activePlaylistId)
-      .sort((a, b) => (a.sort_key ?? 0) - (b.sort_key ?? 0))
-      .map((pi) => pi.track_id);
-    const byId = new Map(tracks.map((t) => [t.id, t]));
-    list = orderedIds.map((id) => byId.get(id)).filter(Boolean);
+function renderSyncStatus(snap = syncEngine.getState()) {
+  const pill = $('sync-pill');
+  if (!pill) return;
+  if (snap.conflictCount > 0) {
+    pill.textContent = `${snap.conflictCount} conflict${snap.conflictCount === 1 ? '' : 's'}`;
+    pill.className = 'pill warn';
+  } else if (snap.state === SYNC_STATES.SYNCING) {
+    pill.textContent = 'Syncing…';
+    pill.className = 'pill accent';
+  } else if (!snap.online || snap.state === SYNC_STATES.OFFLINE) {
+    pill.textContent = snap.outboxCount > 0 ? `Offline · ${snap.outboxCount} pending` : 'Offline';
+    pill.className = 'pill warn';
+  } else if (snap.outboxCount > 0) {
+    pill.textContent = `${snap.outboxCount} pending`;
+    pill.className = 'pill warn';
+  } else if (snap.state === SYNC_STATES.ERROR) {
+    pill.textContent = 'Sync error';
+    pill.className = 'pill err';
+  } else {
+    pill.textContent = 'Synced';
+    pill.className = 'pill ok';
   }
+
+  const banner = $('conflicts-banner');
+  if (banner) {
+    if (snap.conflictCount > 0) {
+      $('conflicts-banner-text').textContent = `${snap.conflictCount} sync conflict${snap.conflictCount === 1 ? '' : 's'} need review`;
+      banner.hidden = false;
+    } else {
+      banner.hidden = true;
+    }
+  }
+}
+
+async function hydrateFromReplica() {
+  await syncEngine.init();
+  const snap = syncEngine.getState();
+  if (snap.libraryId) libraryId = snap.libraryId;
+  tracks = await syncEngine.getTracks();
+  playlists = await syncEngine.getPlaylists();
+  playlistItems = await syncEngine.getPlaylistItems();
+  currentConflicts = await syncEngine.getConflicts();
+  player.setTracks(tracks);
+  renderSyncStatus(syncEngine.getState());
+  renderPlaylists();
+  await renderTracks();
+  if (!$('conflicts-modal').hidden) {
+    renderConflictsModal();
+  }
+}
+
+async function triggerSync({ manual = false } = {}) {
+  // If we booted offline from the IndexedDB replica, re-hydrate CSRF token on reconnect before mutating
+  if (!csrfToken && navigator.onLine !== false) {
+    const sess = await api('/auth/session');
+    if (sess.ok) {
+      csrfToken = sess.data.csrfToken;
+      libraryId = sess.data.libraryId || libraryId;
+      sessionInfo = sess.data.session;
+    } else if (sess.status === 401) {
+      csrfToken = null;
+      $('app-view').hidden = true;
+      $('login-view').hidden = false;
+      return { ok: false, status: 401 };
+    }
+  }
+
+  const res = await syncEngine.sync();
+  await hydrateFromReplica();
+  await refreshAllCacheStatuses();
+  renderPlayer(player.getState());
+
+  if (!res.ok && res.status === 401) {
+    csrfToken = null;
+    $('app-view').hidden = true;
+    $('login-view').hidden = false;
+    return res;
+  }
+  if (manual) {
+    if (res.offline) showToast('Offline — changes queued locally.');
+    else if (!res.ok) showToast(res.error || 'Sync failed.');
+    else if (res.conflictCount > 0) showToast(`Synced with ${res.conflictCount} conflict(s) to resolve.`);
+    else showToast('Library synced.');
+  }
+  return res;
+}
+
+function getVisibleRows() {
+  let rows;
+  if (activePlaylistId) {
+    const byId = new Map(tracks.map((t) => [t.id, t]));
+    rows = playlistItems
+      .filter((pi) => pi.playlist_id === activePlaylistId)
+      .sort((a, b) => (Number(a.sort_key) || 0) - (Number(b.sort_key) || 0) || String(a.id).localeCompare(String(b.id)))
+      .map((item) => {
+        const track = byId.get(item.track_id);
+        return track ? { track, item } : null;
+      })
+      .filter(Boolean);
+  } else {
+    rows = tracks.map((track) => ({ track, item: null }));
+  }
+
   const q = searchQuery.trim().toLowerCase();
-  if (!q) return list;
-  return list.filter((t) => {
+  if (!q) return rows;
+  return rows.filter(({ track: t }) => {
     const moods = parseMoodList(t).join(' ');
     const hay = [t.title, t.artist, t.album, t.genre, moods].filter(Boolean).join(' ').toLowerCase();
     return hay.includes(q);
   });
+}
+
+function filteredTracks() {
+  return getVisibleRows().map((r) => r.track);
 }
 
 function renderPlaylists() {
@@ -565,30 +703,36 @@ function renderPlaylists() {
       const count = playlistItems.filter((pi) => pi.playlist_id === pl.id).length;
       $('active-playlist-name').textContent = pl.name;
       $('active-playlist-count').textContent = `${count} track${count === 1 ? '' : 's'}`;
+      $('active-playlist-desc').textContent = pl.description || '';
       plBar.hidden = false;
       return;
     }
   }
+  activePlaylistId = null;
   plBar.hidden = true;
 }
 
-function renderTracks() {
+async function renderTracks() {
   const listEl = $('track-list');
-  const visible = filteredTracks();
+  const rows = getVisibleRows();
+  replicaVisibleRows = rows;
+  const visibleTracks = rows.map((r) => r.track);
   const activeTrackId = player.getState().currentTrackId;
+  const canReorder = Boolean(activePlaylistId) && !searchQuery.trim();
 
-  if (visible.length === 0) {
-    listEl.innerHTML = `<div class="empty-state card"><strong>${tracks.length === 0 ? 'Your library is empty' : 'No matching tracks'}</strong><span class="small">${tracks.length === 0 ? 'Import tracks using the Localify CLI (Milestone 2) and click Refresh.' : 'Try clearing your search or playlist filter.'}</span></div>`;
+  if (rows.length === 0) {
+    listEl.innerHTML = `<div class="empty-state card"><strong>${tracks.length === 0 ? 'Your library is empty' : 'No matching tracks'}</strong><span class="small">${tracks.length === 0 ? 'Import tracks using the Localify CLI (Milestone 2) and click Sync Now.' : 'Try clearing your search or playlist filter.'}</span></div>`;
     return;
   }
 
   const frag = document.createDocumentFragment();
-  for (const track of visible) {
+  rows.forEach(({ track, item }, idx) => {
     const st = downloadManager.getStatus(libraryId, track.media_id);
     const isPlayingThis = track.id === activeTrackId;
     const row = document.createElement('div');
     row.className = `track-row${isPlayingThis ? ' active' : ''}`;
     row.dataset.trackId = track.id;
+    if (item) row.dataset.itemId = item.id;
 
     // Artwork play button
     const artBtn = document.createElement('button');
@@ -601,14 +745,14 @@ function renderTracks() {
     img.loading = 'lazy';
     artBtn.appendChild(img);
     artBtn.addEventListener('click', () => {
-      player.playTrack(track, { queueTracks: visible });
+      player.playTrack(track, { queueTracks: visibleTracks });
     });
 
     // Metadata column
     const info = document.createElement('div');
     info.className = 'track-info';
     info.addEventListener('click', () => {
-      player.playTrack(track, { queueTracks: visible });
+      player.playTrack(track, { queueTracks: visibleTracks });
     });
 
     const title = document.createElement('div');
@@ -659,6 +803,77 @@ function renderTracks() {
     dur.textContent = fmtTime((Number(track.duration_ms) || 0) / 1000);
     actions.appendChild(dur);
 
+    if (canReorder && item) {
+      const upBtn = document.createElement('button');
+      upBtn.type = 'button';
+      upBtn.className = 'btn sm';
+      upBtn.textContent = '↑';
+      upBtn.title = 'Move up';
+      upBtn.setAttribute('aria-label', `Move ${track.title} up`);
+      upBtn.disabled = idx === 0;
+      upBtn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const prevKey = idx >= 2 ? Number(rows[idx - 2].item.sort_key) : null;
+        const nextKey = Number(rows[idx - 1].item.sort_key);
+        await syncEngine.movePlaylistItem(item.id, { prevKey, nextKey });
+        await hydrateFromReplica();
+        if (navigator.onLine !== false) triggerSync().catch(() => {});
+      });
+
+      const downBtn = document.createElement('button');
+      downBtn.type = 'button';
+      downBtn.className = 'btn sm';
+      downBtn.textContent = '↓';
+      downBtn.title = 'Move down';
+      downBtn.setAttribute('aria-label', `Move ${track.title} down`);
+      downBtn.disabled = idx === rows.length - 1;
+      downBtn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const prevKey = Number(rows[idx + 1].item.sort_key);
+        const nextKey = idx + 2 < rows.length ? Number(rows[idx + 2].item.sort_key) : null;
+        await syncEngine.movePlaylistItem(item.id, { prevKey, nextKey });
+        await hydrateFromReplica();
+        if (navigator.onLine !== false) triggerSync().catch(() => {});
+      });
+
+      const rmItemBtn = document.createElement('button');
+      rmItemBtn.type = 'button';
+      rmItemBtn.className = 'btn danger sm';
+      rmItemBtn.textContent = '✕';
+      rmItemBtn.title = 'Remove from playlist';
+      rmItemBtn.setAttribute('aria-label', `Remove ${track.title} from playlist`);
+      rmItemBtn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        await syncEngine.removePlaylistItem(item.id);
+        await hydrateFromReplica();
+        showToast(`Removed "${track.title}" from playlist.`);
+        if (navigator.onLine !== false) triggerSync().catch(() => {});
+      });
+
+      actions.append(upBtn, downBtn, rmItemBtn);
+    } else {
+      const addPlBtn = document.createElement('button');
+      addPlBtn.type = 'button';
+      addPlBtn.className = 'btn sm';
+      addPlBtn.textContent = '+ Pl';
+      addPlBtn.title = 'Add to playlist';
+      addPlBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openAddToPlaylistModal(track);
+      });
+      actions.appendChild(addPlBtn);
+    }
+
+    const editBtn = document.createElement('button');
+    editBtn.type = 'button';
+    editBtn.className = 'btn sm';
+    editBtn.textContent = 'Edit';
+    editBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openTrackModal(track);
+    });
+    actions.appendChild(editBtn);
+
     const dlBtn = document.createElement('button');
     dlBtn.type = 'button';
     dlBtn.className = `btn sm${st.state === DOWNLOAD_STATES.COMPLETE ? ' danger' : ''}`;
@@ -690,9 +905,193 @@ function renderTracks() {
 
     row.append(artBtn, info, actions);
     frag.appendChild(row);
-  }
+  });
 
   listEl.replaceChildren(frag);
+}
+
+// ── Modals: Playlists, Track Editor, Conflict Resolution ──────────────────────
+function openPlaylistModal(playlist = null) {
+  editingPlaylistId = playlist ? playlist.id : null;
+  $('playlist-modal-title').textContent = playlist ? 'Edit Playlist' : 'New Playlist';
+  $('pl-name').value = playlist ? playlist.name || '' : '';
+  $('pl-desc').value = playlist ? playlist.description || '' : '';
+  $('playlist-form-msg').hidden = true;
+  $('playlist-modal').hidden = false;
+  $('pl-name').focus();
+}
+
+function closePlaylistModal() {
+  $('playlist-modal').hidden = true;
+  editingPlaylistId = null;
+}
+
+function openAddToPlaylistModal(track) {
+  addToPlaylistTrackId = track.id;
+  $('add-pl-track-name').textContent = `${track.title} — ${track.artist || 'Unknown Artist'}`;
+  const listEl = $('add-pl-list');
+  const frag = document.createDocumentFragment();
+
+  if (playlists.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'muted small';
+    empty.textContent = 'No playlists yet. Create one first.';
+    frag.appendChild(empty);
+  } else {
+    for (const pl of playlists) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'modal-list-item';
+      const nameSpan = document.createElement('strong');
+      nameSpan.textContent = pl.name;
+      const count = playlistItems.filter((i) => i.playlist_id === pl.id).length;
+      const countSpan = document.createElement('span');
+      countSpan.className = 'muted small';
+      countSpan.textContent = `${count} track${count === 1 ? '' : 's'}`;
+      btn.append(nameSpan, countSpan);
+      btn.addEventListener('click', async () => {
+        await syncEngine.addTrackToPlaylist(pl.id, track.id);
+        await hydrateFromReplica();
+        closeAddToPlaylistModal();
+        showToast(`Added "${track.title}" to "${pl.name}".`);
+        if (navigator.onLine !== false) triggerSync().catch(() => {});
+      });
+      frag.appendChild(btn);
+    }
+  }
+  listEl.replaceChildren(frag);
+  $('add-to-playlist-modal').hidden = false;
+}
+
+function closeAddToPlaylistModal() {
+  $('add-to-playlist-modal').hidden = true;
+  addToPlaylistTrackId = null;
+}
+
+function openTrackModal(track) {
+  editingTrackId = track.id;
+  $('tr-title').value = track.title || '';
+  $('tr-artist').value = track.artist || '';
+  $('tr-album').value = track.album || '';
+  $('tr-genre').value = track.genre || '';
+  $('tr-year').value = track.year ?? '';
+  $('tr-bpm').value = track.bpm ?? '';
+  $('tr-energy').value = track.energy ?? '';
+  $('tr-moods').value = parseMoodList(track).join(', ');
+  $('track-form-msg').hidden = true;
+  $('track-modal').hidden = false;
+  $('tr-title').focus();
+}
+
+function closeTrackModal() {
+  $('track-modal').hidden = true;
+  editingTrackId = null;
+}
+
+function formatFieldVal(val) {
+  if (val === null || val === undefined || val === '') return '(empty)';
+  if (Array.isArray(val)) return val.join(', ') || '(empty)';
+  return String(val);
+}
+
+function renderConflictsModal() {
+  const listEl = $('conflicts-list');
+  const frag = document.createDocumentFragment();
+  if (currentConflicts.length === 0) {
+    const p = document.createElement('div');
+    p.className = 'muted small';
+    p.textContent = 'No unresolved conflicts.';
+    frag.appendChild(p);
+    listEl.replaceChildren(frag);
+    return;
+  }
+
+  for (const c of currentConflicts) {
+    const card = document.createElement('div');
+    card.className = 'conflict-card';
+
+    const title = document.createElement('strong');
+    const entityLabel = c.entityType === 'track' ? 'Track' : 'Playlist';
+    title.textContent = `${entityLabel} conflict: ${c.serverSnapshot?.title || c.serverSnapshot?.name || c.entityId}`;
+    card.appendChild(title);
+
+    const fields = c.conflictedFields?.length ? c.conflictedFields : Object.keys(c.localPatch || {});
+    for (const f of fields) {
+      const diff = document.createElement('div');
+      diff.className = 'conflict-diff';
+
+      const colKey = f === 'albumArtist' ? 'album_artist' : f === 'moods' ? 'mood_json' : f;
+      const localVal = c.localPatch?.[f];
+      let serverVal = c.serverSnapshot?.[colKey];
+      if (f === 'moods' && typeof serverVal === 'string') {
+        try {
+          serverVal = JSON.parse(serverVal);
+        } catch {
+          // keep string
+        }
+      }
+
+      const mine = document.createElement('div');
+      mine.className = 'conflict-side';
+      const mineLbl = document.createElement('div');
+      mineLbl.className = 'small muted';
+      mineLbl.textContent = `Your edit (${f})`;
+      const mineVal = document.createElement('div');
+      mineVal.textContent = formatFieldVal(localVal);
+      mine.append(mineLbl, mineVal);
+
+      const srv = document.createElement('div');
+      srv.className = 'conflict-side';
+      const srvLbl = document.createElement('div');
+      srvLbl.className = 'small muted';
+      srvLbl.textContent = `Server (${f})`;
+      const srvVal = document.createElement('div');
+      srvVal.textContent = formatFieldVal(serverVal);
+      srv.append(srvLbl, srvVal);
+
+      diff.append(mine, srv);
+      card.appendChild(diff);
+    }
+
+    const actions = document.createElement('div');
+    actions.className = 'row';
+    const keepBtn = document.createElement('button');
+    keepBtn.type = 'button';
+    keepBtn.className = 'btn primary sm';
+    keepBtn.textContent = 'Keep Mine';
+    keepBtn.addEventListener('click', async () => {
+      await syncEngine.resolveConflict(c.id, 'keep_mine');
+      await hydrateFromReplica();
+      renderConflictsModal();
+      showToast('Applied your version.');
+    });
+
+    const useSrvBtn = document.createElement('button');
+    useSrvBtn.type = 'button';
+    useSrvBtn.className = 'btn sm';
+    useSrvBtn.textContent = 'Use Server';
+    useSrvBtn.addEventListener('click', async () => {
+      await syncEngine.resolveConflict(c.id, 'use_server');
+      await hydrateFromReplica();
+      renderConflictsModal();
+      showToast('Kept server version.');
+    });
+
+    actions.append(keepBtn, useSrvBtn);
+    card.appendChild(actions);
+    frag.appendChild(card);
+  }
+  listEl.replaceChildren(frag);
+}
+
+async function openConflictsModal() {
+  currentConflicts = await syncEngine.getConflicts();
+  renderConflictsModal();
+  $('conflicts-modal').hidden = false;
+}
+
+function closeConflictsModal() {
+  $('conflicts-modal').hidden = true;
 }
 
 function renderQueueBanner() {
@@ -975,44 +1374,24 @@ async function loadAccount() {
 async function loadLibrary() {
   const errEl = $('library-msg');
   errEl.hidden = true;
-  const res = await api('/library?limit=200');
-  if (res.ok) {
-    libraryId = res.data.libraryId || libraryId;
-    tracks = Array.isArray(res.data.tracks) ? res.data.tracks : [];
-    playlists = Array.isArray(res.data.playlists) ? res.data.playlists : [];
-    playlistItems = Array.isArray(res.data.playlistItems) ? res.data.playlistItems : [];
-    cacheLibrarySnapshot();
-  } else if (res.status === 401) {
-    csrfToken = null;
-    $('app-view').hidden = true;
-    $('login-view').hidden = false;
-    return;
+  await hydrateFromReplica();
+  if (navigator.onLine !== false) {
+    await triggerSync();
   } else {
-    const cached = readCachedLibrarySnapshot();
-    if (cached) {
-      libraryId = cached.libraryId || libraryId;
-      tracks = cached.tracks || [];
-      playlists = cached.playlists || [];
-      playlistItems = cached.playlistItems || [];
-      errEl.textContent = 'Offline — showing last cached library snapshot.';
-      errEl.hidden = false;
-    } else {
-      errEl.textContent = res.data?.error?.message || `Failed to load library (HTTP ${res.status}).`;
-      errEl.hidden = false;
-    }
+    errEl.textContent = 'Offline — showing local replica.';
+    errEl.hidden = false;
   }
-
-  player.setTracks(tracks);
-  renderPlaylists();
-  renderTracks();
-  await refreshAllCacheStatuses();
-  renderPlayer(player.getState());
 }
 
 async function performClientLogoutCleanup(clearCaches) {
   player.stop();
   player.clearPersisted();
   clearCachedLibrarySnapshot();
+  await syncEngine.clearAll().catch(() => {});
+  tracks = [];
+  playlists = [];
+  playlistItems = [];
+  currentConflicts = [];
   csrfToken = null;
   sessionInfo = null;
   if (clearCaches) {
@@ -1027,21 +1406,29 @@ async function performClientLogoutCleanup(clearCaches) {
 }
 
 async function bootstrapSession() {
+  await hydrateFromReplica();
+  const hasReplica = tracks.length > 0 || playlists.length > 0 || syncEngine.getState().cursor !== null;
+
   const sess = await api('/auth/session');
   if (!sess.ok) {
-    // Allow staying in offline view if we have a cached library and offline-only mode is on
-    const cached = readCachedLibrarySnapshot();
-    if (sess.status === 0 && cached && settings.offlineOnly) {
-      libraryId = cached.libraryId || libraryId;
-      tracks = cached.tracks || [];
-      playlists = cached.playlists || [];
-      playlistItems = cached.playlistItems || [];
+    // Allow staying in offline view whenever we have a synced IndexedDB replica and are offline
+    if (sess.status === 0 && (hasReplica || readCachedLibrarySnapshot())) {
+      if (!hasReplica) {
+        const cached = readCachedLibrarySnapshot();
+        if (cached) {
+          libraryId = cached.libraryId || libraryId;
+          tracks = cached.tracks || [];
+          playlists = cached.playlists || [];
+          playlistItems = cached.playlistItems || [];
+        }
+      }
       $('login-view').hidden = true;
       $('app-view').hidden = false;
       player.setTracks(tracks);
       player.restore();
+      renderSyncStatus({ ...syncEngine.getState(), state: SYNC_STATES.OFFLINE, online: false });
       renderPlaylists();
-      renderTracks();
+      await renderTracks();
       await refreshAllCacheStatuses();
       return;
     }
@@ -1052,14 +1439,15 @@ async function bootstrapSession() {
     return;
   }
   csrfToken = sess.data.csrfToken;
-  libraryId = sess.data.libraryId || 'default';
+  libraryId = sess.data.libraryId || libraryId || 'default';
   sessionInfo = sess.data.session;
   $('login-view').hidden = true;
   $('app-view').hidden = false;
 
-  await loadLibrary();
+  await hydrateFromReplica();
   player.restore();
   renderPlayer(player.getState());
+  await triggerSync();
   loadAccount().catch(() => {});
   updateStorageSummary();
 }
@@ -1140,7 +1528,27 @@ $('search-input').addEventListener('input', (e) => {
   searchQuery = e.target.value;
   renderTracks();
 });
-$('refresh-library-btn').addEventListener('click', () => loadLibrary());
+$('sync-now-btn').addEventListener('click', () => triggerSync({ manual: true }));
+$('sync-pill').addEventListener('click', () => {
+  if (syncEngine.getState().conflictCount > 0) openConflictsModal();
+  else triggerSync({ manual: true });
+});
+$('open-conflicts-btn').addEventListener('click', () => openConflictsModal());
+$('new-playlist-btn').addEventListener('click', () => openPlaylistModal(null));
+$('edit-playlist-btn').addEventListener('click', () => {
+  const pl = playlists.find((p) => p.id === activePlaylistId);
+  if (pl) openPlaylistModal(pl);
+});
+$('delete-playlist-btn').addEventListener('click', async () => {
+  const pl = playlists.find((p) => p.id === activePlaylistId);
+  if (!pl) return;
+  if (!confirm(`Delete playlist "${pl.name}"?`)) return;
+  await syncEngine.deletePlaylist(pl.id);
+  activePlaylistId = null;
+  await hydrateFromReplica();
+  showToast(`Deleted playlist "${pl.name}".`);
+  if (navigator.onLine !== false) triggerSync().catch(() => {});
+});
 $('download-all-btn').addEventListener('click', enqueueDownloadAll);
 $('download-playlist-btn').addEventListener('click', () => {
   if (!activePlaylistId) return;
@@ -1152,6 +1560,109 @@ $('download-playlist-btn').addEventListener('click', () => {
 $('cancel-downloads-btn').addEventListener('click', () => {
   const n = downloadManager.cancelAll();
   showToast(`Cancelled ${n} queued/active download(s).`);
+});
+
+// Playlist modal wiring
+$('playlist-modal-close').addEventListener('click', closePlaylistModal);
+$('playlist-modal-cancel').addEventListener('click', closePlaylistModal);
+$('playlist-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const name = $('pl-name').value.trim();
+  const description = $('pl-desc').value.trim() || null;
+  const msg = $('playlist-form-msg');
+  msg.hidden = true;
+  if (!name) {
+    msg.textContent = 'Playlist name is required.';
+    msg.hidden = false;
+    return;
+  }
+  try {
+    if (editingPlaylistId) {
+      await syncEngine.patchPlaylist(editingPlaylistId, { name, description });
+      showToast(`Updated "${name}".`);
+    } else {
+      const created = await syncEngine.createPlaylist({ name, description });
+      activePlaylistId = created.playlist.id;
+      showToast(`Created playlist "${name}".`);
+    }
+    closePlaylistModal();
+    await hydrateFromReplica();
+    if (navigator.onLine !== false) triggerSync().catch(() => {});
+  } catch (err) {
+    msg.textContent = err?.message || 'Failed to save playlist.';
+    msg.hidden = false;
+  }
+});
+
+// Add to playlist modal wiring
+$('add-pl-modal-close').addEventListener('click', closeAddToPlaylistModal);
+
+// Track editor modal wiring
+$('track-modal-close').addEventListener('click', closeTrackModal);
+$('track-modal-cancel').addEventListener('click', closeTrackModal);
+$('track-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  if (!editingTrackId) return;
+  const msg = $('track-form-msg');
+  msg.hidden = true;
+  const title = $('tr-title').value.trim();
+  if (!title) {
+    msg.textContent = 'Title is required.';
+    msg.hidden = false;
+    return;
+  }
+  const moodsRaw = $('tr-moods').value.trim();
+  const moods = moodsRaw
+    ? moodsRaw.split(',').map((m) => m.trim()).filter(Boolean).slice(0, 12)
+    : null;
+  const yearVal = $('tr-year').value.trim();
+  const bpmVal = $('tr-bpm').value.trim();
+  const energyVal = $('tr-energy').value.trim();
+
+  const patch = {
+    title,
+    artist: $('tr-artist').value.trim() || null,
+    album: $('tr-album').value.trim() || null,
+    genre: $('tr-genre').value.trim() || null,
+    year: yearVal ? Number.parseInt(yearVal, 10) : null,
+    bpm: bpmVal ? Number(bpmVal) : null,
+    energy: energyVal ? Number(energyVal) : null,
+    moods,
+  };
+
+  try {
+    await syncEngine.patchTrack(editingTrackId, patch);
+    closeTrackModal();
+    await hydrateFromReplica();
+    showToast(`Saved "${title}".`);
+    if (navigator.onLine !== false) triggerSync().catch(() => {});
+  } catch (err) {
+    msg.textContent = err?.message || 'Failed to save track.';
+    msg.hidden = false;
+  }
+});
+
+$('track-delete-btn').addEventListener('click', async () => {
+  if (!editingTrackId) return;
+  const track = tracks.find((t) => t.id === editingTrackId);
+  if (!confirm(`Delete track "${track?.title || 'this track'}"?`)) return;
+  await syncEngine.deleteTrack(editingTrackId);
+  closeTrackModal();
+  await hydrateFromReplica();
+  showToast(`Deleted "${track?.title || 'track'}".`);
+  if (navigator.onLine !== false) triggerSync().catch(() => {});
+});
+
+// Conflicts modal wiring
+$('conflicts-modal-close').addEventListener('click', closeConflictsModal);
+
+// Auto-sync on browser reconnect
+window.addEventListener('online', () => {
+  renderSyncStatus({ ...syncEngine.getState(), online: true });
+  triggerSync().catch(() => {});
+});
+window.addEventListener('offline', () => {
+  renderSyncStatus({ ...syncEngine.getState(), state: SYNC_STATES.OFFLINE, online: false });
 });
 
 // Offline & Storage controls
@@ -1214,6 +1725,13 @@ $('refresh-account-btn').addEventListener('click', () => {
   loadAccount();
 });
 $('logout-btn').addEventListener('click', async () => {
+  const st = syncEngine.getState();
+  if (st.outboxCount > 0 || st.conflictCount > 0) {
+    const ok = confirm(
+      `You have ${st.outboxCount} unsynced change(s) and ${st.conflictCount} conflict(s). Logging out will clear them from this device. Continue?`,
+    );
+    if (!ok) return;
+  }
   const clearCaches = $('logout-clear-cache').checked;
   await api('/auth/logout', { method: 'POST' });
   await performClientLogoutCleanup(clearCaches);

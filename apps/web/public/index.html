@@ -54,6 +54,7 @@
               <h1>Localify</h1>
             </div>
             <div class="status-pills">
+              <button id="sync-pill" class="pill" type="button" title="Click to sync or resolve conflicts">Synced</button>
               <span id="offline-pill" class="pill warn" hidden>Offline Only</span>
               <span id="sw-pill" class="pill">SW: init</span>
               <span id="health-pill" class="pill">checking…</span>
@@ -70,6 +71,14 @@
       <main class="main">
         <!-- Library Tab -->
         <section id="tab-library" style="display: grid; gap: 14px;">
+          <div id="conflicts-banner" class="conflict-banner" hidden>
+            <div>
+              <strong id="conflicts-banner-text">Sync conflicts need review</strong>
+              <div class="muted small">Choose Keep Mine or Use Server for each conflicting edit.</div>
+            </div>
+            <button id="open-conflicts-btn" class="btn sm warn-btn" type="button">Resolve Conflicts</button>
+          </div>
+
           <div class="library-toolbar">
             <input
               id="search-input"
@@ -78,18 +87,24 @@
               placeholder="Search title, artist, album, genre, mood…"
               aria-label="Search library"
             />
-            <button id="refresh-library-btn" class="btn" type="button">Refresh</button>
+            <button id="new-playlist-btn" class="btn" type="button">+ Playlist</button>
+            <button id="sync-now-btn" class="btn" type="button">Sync Now</button>
             <button id="download-all-btn" class="btn primary" type="button">Download All</button>
           </div>
 
           <div id="playlist-row" class="chip-row" aria-label="Playlists"></div>
 
           <div id="playlist-actions" class="row between card" style="padding: 10px 14px;" hidden>
-            <div>
+            <div style="min-width: 0;">
               <strong id="active-playlist-name"></strong>
               <span id="active-playlist-count" class="muted small" style="margin-left: 8px;"></span>
+              <div id="active-playlist-desc" class="muted small"></div>
             </div>
-            <button id="download-playlist-btn" class="btn primary sm" type="button">Download Playlist</button>
+            <div class="row" style="gap: 6px;">
+              <button id="edit-playlist-btn" class="btn sm" type="button">Edit</button>
+              <button id="delete-playlist-btn" class="btn danger sm" type="button">Delete</button>
+              <button id="download-playlist-btn" class="btn primary sm" type="button">Download Playlist</button>
+            </div>
           </div>
 
           <div id="queue-banner" class="queue-banner" hidden>
@@ -301,6 +316,112 @@
             <div id="queue-preview" class="queue-preview"></div>
           </div>
         </div>
+      </div>
+    </div>
+
+    <!-- Create / Edit Playlist Modal -->
+    <div id="playlist-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="playlist-modal-title" hidden>
+      <div class="modal-card card">
+        <div class="row between">
+          <h2 id="playlist-modal-title">New Playlist</h2>
+          <button id="playlist-modal-close" class="btn sm" type="button">Close</button>
+        </div>
+        <form id="playlist-form" class="modal-form">
+          <label class="field">
+            <span class="small muted">Name</span>
+            <input id="pl-name" class="input" type="text" maxlength="120" required placeholder="Late Night Drives" />
+          </label>
+          <label class="field">
+            <span class="small muted">Description (optional)</span>
+            <textarea id="pl-desc" class="input" rows="2" maxlength="500" placeholder="Optional notes…"></textarea>
+          </label>
+          <div id="playlist-form-msg" class="inline-msg err" hidden></div>
+          <div class="row between" style="margin-top: 4px;">
+            <button id="playlist-modal-cancel" class="btn" type="button">Cancel</button>
+            <button id="playlist-modal-save" class="btn primary" type="submit">Save Playlist</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- Add Track to Playlist Modal -->
+    <div id="add-to-playlist-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="add-pl-modal-title" hidden>
+      <div class="modal-card card">
+        <div class="row between">
+          <h2 id="add-pl-modal-title">Add to Playlist</h2>
+          <button id="add-pl-modal-close" class="btn sm" type="button">Close</button>
+        </div>
+        <div id="add-pl-track-name" class="muted small"></div>
+        <div id="add-pl-list" class="modal-list"></div>
+      </div>
+    </div>
+
+    <!-- Track Metadata Editor Modal -->
+    <div id="track-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="track-modal-title" hidden>
+      <div class="modal-card card">
+        <div class="row between">
+          <h2 id="track-modal-title">Edit Track</h2>
+          <button id="track-modal-close" class="btn sm" type="button">Close</button>
+        </div>
+        <form id="track-form" class="modal-form">
+          <label class="field">
+            <span class="small muted">Title</span>
+            <input id="tr-title" class="input" type="text" maxlength="240" required />
+          </label>
+          <div class="field-grid">
+            <label class="field">
+              <span class="small muted">Artist</span>
+              <input id="tr-artist" class="input" type="text" maxlength="240" />
+            </label>
+            <label class="field">
+              <span class="small muted">Album</span>
+              <input id="tr-album" class="input" type="text" maxlength="240" />
+            </label>
+          </div>
+          <div class="field-grid">
+            <label class="field">
+              <span class="small muted">Genre</span>
+              <input id="tr-genre" class="input" type="text" maxlength="100" />
+            </label>
+            <label class="field">
+              <span class="small muted">Year</span>
+              <input id="tr-year" class="input" type="number" min="1850" max="2200" step="1" />
+            </label>
+          </div>
+          <div class="field-grid">
+            <label class="field">
+              <span class="small muted">BPM</span>
+              <input id="tr-bpm" class="input" type="number" min="1" max="400" step="0.1" />
+            </label>
+            <label class="field">
+              <span class="small muted">Energy (0–1)</span>
+              <input id="tr-energy" class="input" type="number" min="0" max="1" step="0.01" />
+            </label>
+          </div>
+          <label class="field">
+            <span class="small muted">Moods (comma-separated)</span>
+            <input id="tr-moods" class="input" type="text" placeholder="chill, synth, focus" />
+          </label>
+          <div id="track-form-msg" class="inline-msg err" hidden></div>
+          <div class="row between" style="margin-top: 4px;">
+            <button id="track-delete-btn" class="btn danger" type="button">Delete Track</button>
+            <div class="row" style="gap: 8px;">
+              <button id="track-modal-cancel" class="btn" type="button">Cancel</button>
+              <button id="track-modal-save" class="btn primary" type="submit">Save Changes</button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- Sync Conflict Resolution Modal -->
+    <div id="conflicts-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="conflicts-modal-title" hidden>
+      <div class="modal-card card">
+        <div class="row between">
+          <h2 id="conflicts-modal-title">Resolve Sync Conflicts</h2>
+          <button id="conflicts-modal-close" class="btn sm" type="button">Close</button>
+        </div>
+        <div id="conflicts-list" class="modal-list"></div>
       </div>
     </div>
 

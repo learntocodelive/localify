@@ -35,6 +35,7 @@ const WORKER_MODULES = [
   'apps/worker/src/index.js',
   'apps/worker/src/usage.js',
   'apps/worker/src/ingestion.js',
+  'apps/worker/src/sync.js',
   'packages/contracts/index.js',
   'packages/auth/index.js',
   'packages/storage/index.js',

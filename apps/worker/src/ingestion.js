@@ -765,22 +765,42 @@ export async function handleDeleteTrack(env, trackId) {
   const nowMs = Date.now();
   const nextRevision = Number(existing.revision) + 1;
 
-  await env.DB.batch([
+  const affectedItemsRes = await env.DB.prepare(
+    `SELECT id, revision FROM playlist_items WHERE track_id = ? AND deleted_at IS NULL`,
+  )
+    .bind(trackId)
+    .all();
+  const affectedItems = affectedItemsRes?.results || [];
+
+  const stmts = [
     env.DB.prepare(`UPDATE tracks SET deleted_at = ?, updated_at = ?, revision = ? WHERE id = ? AND deleted_at IS NULL`).bind(
       nowMs,
       nowMs,
       nextRevision,
       trackId,
     ),
-    env.DB.prepare(`UPDATE playlist_items SET deleted_at = ?, revision = revision + 1 WHERE track_id = ? AND deleted_at IS NULL`).bind(
-      nowMs,
-      trackId,
-    ),
     env.DB.prepare(
       `INSERT INTO changes (entity_type, entity_id, revision, operation, changed_at)
        VALUES ('track', ?, ?, 'delete', ?)`,
     ).bind(trackId, nextRevision, nowMs),
-  ]);
+  ];
+
+  for (const item of affectedItems) {
+    const itemNextRev = Number(item.revision) + 1;
+    stmts.push(
+      env.DB.prepare(`UPDATE playlist_items SET deleted_at = ?, revision = ? WHERE id = ? AND deleted_at IS NULL`).bind(
+        nowMs,
+        itemNextRev,
+        item.id,
+      ),
+      env.DB.prepare(
+        `INSERT INTO changes (entity_type, entity_id, revision, operation, changed_at)
+         VALUES ('playlist_item', ?, ?, 'delete', ?)`,
+      ).bind(item.id, itemNextRev, nowMs),
+    );
+  }
+
+  await env.DB.batch(stmts);
 
   // If no other active track references this immutable media blob, mark deleting & enqueue GC
   let gcQueued = false;

@@ -22,6 +22,11 @@ const MAPPINGS = [
     to: path.join(VENDOR_DIR, 'player'),
     files: ['index.js', 'autoplay.js', 'sleep-timer.js', 'media-session.js'],
   },
+  {
+    from: path.join(ROOT_DIR, 'packages', 'sync'),
+    to: path.join(VENDOR_DIR, 'sync'),
+    files: ['index.js', 'store.js', 'engine.js'],
+  },
 ];
 
 export function syncWebVendor() {

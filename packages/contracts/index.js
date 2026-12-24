@@ -446,6 +446,231 @@ export function validateCreatePlaylistPayload(data) {
   return { ok: true, value: { name, description } };
 }
 
+// ── Milestone 4: Playlists, fractional sort keys & batch mutations ────────────
+
+export const MAX_MUTATION_BATCH = 50;
+
+export const MUTATION_TYPES = Object.freeze({
+  TRACK_PATCH: 'track.patch',
+  TRACK_DELETE: 'track.delete',
+  PLAYLIST_CREATE: 'playlist.create',
+  PLAYLIST_PATCH: 'playlist.patch',
+  PLAYLIST_DELETE: 'playlist.delete',
+  PLAYLIST_ITEM_ADD: 'playlist_item.add',
+  PLAYLIST_ITEM_MOVE: 'playlist_item.move',
+  PLAYLIST_ITEM_REMOVE: 'playlist_item.remove',
+});
+
+export const ALL_MUTATION_TYPES = new Set(Object.values(MUTATION_TYPES));
+
+export const MUTATION_SCOPES = Object.freeze({
+  [MUTATION_TYPES.TRACK_PATCH]: SCOPES.TRACKS_WRITE,
+  [MUTATION_TYPES.TRACK_DELETE]: SCOPES.TRACKS_DELETE,
+  [MUTATION_TYPES.PLAYLIST_CREATE]: SCOPES.PLAYLISTS_WRITE,
+  [MUTATION_TYPES.PLAYLIST_PATCH]: SCOPES.PLAYLISTS_WRITE,
+  [MUTATION_TYPES.PLAYLIST_DELETE]: SCOPES.PLAYLISTS_DELETE,
+  [MUTATION_TYPES.PLAYLIST_ITEM_ADD]: SCOPES.PLAYLISTS_WRITE,
+  [MUTATION_TYPES.PLAYLIST_ITEM_MOVE]: SCOPES.PLAYLISTS_WRITE,
+  [MUTATION_TYPES.PLAYLIST_ITEM_REMOVE]: SCOPES.PLAYLISTS_WRITE,
+});
+
+const SORT_KEY_STEP = 1000;
+
+/**
+ * Computes a fractional `sort_key` between `prevKey` and `nextKey` for conflict-free
+ * playlist reordering. Handles head, middle, tail, empty, reversed, and identical keys.
+ */
+export function computeFractionalSortKey(prevKey, nextKey) {
+  const hasPrev = prevKey !== null && prevKey !== undefined && Number.isFinite(Number(prevKey));
+  const hasNext = nextKey !== null && nextKey !== undefined && Number.isFinite(Number(nextKey));
+
+  if (!hasPrev && !hasNext) return SORT_KEY_STEP;
+  if (hasPrev && !hasNext) return Number(prevKey) + SORT_KEY_STEP;
+  if (!hasPrev && hasNext) return Number(nextKey) - SORT_KEY_STEP;
+
+  const p = Number(prevKey);
+  const n = Number(nextKey);
+  if (p === n) {
+    // Identical-key nudge so concurrent inserts remain stably distinct (id breaks any tie)
+    const nudge = Math.max(1e-6, Math.abs(p) * 1e-9);
+    return p + nudge;
+  }
+
+  const lo = Math.min(p, n);
+  const hi = Math.max(p, n);
+  const mid = lo + (hi - lo) / 2;
+  if (mid > lo && mid < hi) return mid;
+
+  // IEEE-754 precision floor reached; nudge cleanly off lo
+  const fallback = Math.max(Number.EPSILON * Math.max(1, Math.abs(lo)), 1e-12);
+  return lo + fallback;
+}
+
+/**
+ * Validates PATCH /api/v1/playlists/:id payload.
+ */
+export function validatePatchPlaylistPayload(data) {
+  if (!data || typeof data !== 'object') {
+    return { ok: false, error: 'Request body must be a JSON object.' };
+  }
+  const baseRevision = Number(data.baseRevision);
+  if (!Number.isInteger(baseRevision) || baseRevision < 1) {
+    return { ok: false, error: 'baseRevision must be a positive integer.' };
+  }
+  const patch = {};
+  if ('name' in data) {
+    const name = cleanOptString(data.name, 120);
+    if (name === undefined || !name) {
+      return { ok: false, error: 'Playlist name must be a non-empty string.' };
+    }
+    patch.name = name;
+  }
+  if ('description' in data) {
+    const description = cleanOptString(data.description, 500);
+    if (description === undefined) {
+      return { ok: false, error: 'description must be a string or null.' };
+    }
+    patch.description = description;
+  }
+  if (Object.keys(patch).length === 0) {
+    return { ok: false, error: 'No editable playlist fields provided.' };
+  }
+  return { ok: true, value: { baseRevision, patch } };
+}
+
+/**
+ * Validates POST /api/v1/playlists/:id/items payload.
+ */
+export function validateAddPlaylistItemPayload(data) {
+  if (!data || typeof data !== 'object') {
+    return { ok: false, error: 'Request body must be a JSON object.' };
+  }
+  const trackId = typeof data.trackId === 'string' ? data.trackId.trim() : '';
+  if (!isValidUuid(trackId)) {
+    return { ok: false, error: 'trackId must be a valid UUID.' };
+  }
+
+  let id = null;
+  if (data.id !== undefined && data.id !== null && data.id !== '') {
+    if (typeof data.id !== 'string' || !isValidUuid(data.id.trim())) {
+      return { ok: false, error: 'id must be a valid UUID.' };
+    }
+    id = data.id.trim();
+  }
+
+  let sortKey = null;
+  if (data.sortKey !== undefined && data.sortKey !== null && data.sortKey !== '') {
+    const n = Number(data.sortKey);
+    if (!Number.isFinite(n)) {
+      return { ok: false, error: 'sortKey must be a finite number.' };
+    }
+    sortKey = n;
+  }
+
+  let afterItemId = null;
+  if (data.afterItemId !== undefined && data.afterItemId !== null && data.afterItemId !== '') {
+    if (typeof data.afterItemId !== 'string' || !isValidUuid(data.afterItemId.trim())) {
+      return { ok: false, error: 'afterItemId must be a valid UUID.' };
+    }
+    afterItemId = data.afterItemId.trim();
+  }
+
+  let beforeItemId = null;
+  if (data.beforeItemId !== undefined && data.beforeItemId !== null && data.beforeItemId !== '') {
+    if (typeof data.beforeItemId !== 'string' || !isValidUuid(data.beforeItemId.trim())) {
+      return { ok: false, error: 'beforeItemId must be a valid UUID.' };
+    }
+    beforeItemId = data.beforeItemId.trim();
+  }
+
+  return { ok: true, value: { id, trackId, sortKey, afterItemId, beforeItemId } };
+}
+
+/**
+ * Validates PATCH /api/v1/playlists/:id/items/:itemId payload.
+ */
+export function validatePatchPlaylistItemPayload(data) {
+  if (!data || typeof data !== 'object') {
+    return { ok: false, error: 'Request body must be a JSON object.' };
+  }
+  const baseRevision = Number(data.baseRevision);
+  if (!Number.isInteger(baseRevision) || baseRevision < 1) {
+    return { ok: false, error: 'baseRevision must be a positive integer.' };
+  }
+  const sortKey = Number(data.sortKey);
+  if (!Number.isFinite(sortKey)) {
+    return { ok: false, error: 'sortKey must be a finite number.' };
+  }
+  return { ok: true, value: { baseRevision, sortKey } };
+}
+
+/**
+ * Validates POST /api/v1/mutations payload (array of <= 50 mutations).
+ */
+export function validateMutationsPayload(data) {
+  if (!data || typeof data !== 'object') {
+    return { ok: false, error: 'Request body must be a JSON object.' };
+  }
+  if (!Array.isArray(data.mutations) || data.mutations.length === 0) {
+    return { ok: false, error: 'mutations must be a non-empty array.' };
+  }
+  if (data.mutations.length > MAX_MUTATION_BATCH) {
+    return { ok: false, error: `mutations batch exceeds maximum of ${MAX_MUTATION_BATCH}.` };
+  }
+
+  const normalized = [];
+  for (let i = 0; i < data.mutations.length; i += 1) {
+    const m = data.mutations[i];
+    if (!m || typeof m !== 'object') {
+      return { ok: false, error: `mutations[${i}] must be an object.` };
+    }
+    const mutationId = typeof m.mutationId === 'string' ? m.mutationId.trim() : '';
+    if (!isSafeId(mutationId)) {
+      return { ok: false, error: `mutations[${i}].mutationId must be a safe non-empty ID.` };
+    }
+    const type = typeof m.type === 'string' ? m.type.trim() : '';
+    if (!ALL_MUTATION_TYPES.has(type)) {
+      return { ok: false, error: `mutations[${i}].type is unsupported: ${type}` };
+    }
+
+    const requiresExistingEntity =
+      type !== MUTATION_TYPES.PLAYLIST_CREATE && type !== MUTATION_TYPES.PLAYLIST_ITEM_ADD;
+    let entityId = null;
+    if (m.entityId !== undefined && m.entityId !== null && m.entityId !== '') {
+      if (typeof m.entityId !== 'string' || !isValidUuid(m.entityId.trim())) {
+        return { ok: false, error: `mutations[${i}].entityId must be a valid UUID.` };
+      }
+      entityId = m.entityId.trim();
+    } else if (requiresExistingEntity) {
+      return { ok: false, error: `mutations[${i}].entityId is required for ${type}.` };
+    }
+
+    const requiresBaseRevision =
+      type === MUTATION_TYPES.TRACK_PATCH ||
+      type === MUTATION_TYPES.PLAYLIST_PATCH ||
+      type === MUTATION_TYPES.PLAYLIST_ITEM_MOVE;
+    let baseRevision = null;
+    if (m.baseRevision !== undefined && m.baseRevision !== null && m.baseRevision !== '') {
+      const br = Number(m.baseRevision);
+      if (!Number.isInteger(br) || br < 1) {
+        return { ok: false, error: `mutations[${i}].baseRevision must be a positive integer.` };
+      }
+      baseRevision = br;
+    } else if (requiresBaseRevision) {
+      return { ok: false, error: `mutations[${i}].baseRevision is required for ${type}.` };
+    }
+
+    const payload = m.payload === undefined || m.payload === null ? {} : m.payload;
+    if (typeof payload !== 'object' || Array.isArray(payload)) {
+      return { ok: false, error: `mutations[${i}].payload must be an object.` };
+    }
+
+    normalized.push({ mutationId, type, entityId, baseRevision, payload });
+  }
+
+  return { ok: true, value: { mutations: normalized } };
+}
+
 /**
  * Canonicalizes YouTube / YouTube Music URLs into `{ provider: 'youtube', sourceId, url }`.
  * Returns null if the URL is not a recognized YouTube / YT Music link.
