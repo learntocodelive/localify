@@ -20,8 +20,8 @@ import {
   validatePatchPlaylistItemPayload,
   validatePatchPlaylistPayload,
   validateTrackPatchPayload,
-} from '../../../packages/contracts/index.js';
-import { hasScope, sha256Hex } from '../../../packages/auth/index.js';
+} from '../../../../../packages/contracts/index.js';
+import { hasScope, sha256Hex } from '../../../../../packages/auth/index.js';
 
 const TRACK_PATCH_COL_MAP = Object.freeze({
   title: 'title',

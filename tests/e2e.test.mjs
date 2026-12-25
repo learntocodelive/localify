@@ -673,7 +673,15 @@ test('service worker caches shell, isolates media/artwork caches on activate, se
   assert.ok(cachedPaths.includes('/'));
   assert.ok(cachedPaths.includes('/app.js'));
   assert.ok(cachedPaths.includes('/ui/kit/index.js'));
-  assert.ok(cachedPaths.includes('/ui/kit/upload.js'));
+  assert.ok(cachedPaths.includes('/ui/components/navigation.js'));
+  assert.ok(cachedPaths.includes('/ui/components/dialogs.js'));
+  assert.ok(cachedPaths.includes('/ui/features/library/view.js'));
+  assert.ok(cachedPaths.includes('/ui/features/player/view.js'));
+  assert.ok(cachedPaths.includes('/ui/features/settings/view.js'));
+  assert.ok(cachedPaths.includes('/ui/features/upload/helpers.js'));
+  assert.ok(cachedPaths.includes('/platform/media-session.js'));
+  assert.ok(cachedPaths.includes('/platform/audio-resume.js'));
+  assert.ok(cachedPaths.includes('/platform/viewport.js'));
   assert.ok(cachedPaths.every((p) => !p.startsWith('/api/') && !p.startsWith('/local-media/')));
 
   // 2. Activate removes old shell caches but preserves media & artwork caches

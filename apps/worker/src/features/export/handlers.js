@@ -17,7 +17,7 @@ import {
   isValidSha256Hex,
   jsonError,
   jsonOk,
-} from '../../../packages/contracts/index.js';
+} from '../../../../../packages/contracts/index.js';
 
 export const BACKUP_VERSION = 1;
 const BATCH_CHUNK_SIZE = 50;

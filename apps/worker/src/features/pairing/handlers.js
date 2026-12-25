@@ -26,13 +26,13 @@ import {
   validateApprovePairingPayload,
   validateCreatePairingPayload,
   validateExchangePairingPayload,
-} from '../../../packages/contracts/index.js';
+} from '../../../../../packages/contracts/index.js';
 import {
   constantTimeEqual,
   generateOpaqueToken,
   sha256Hex,
   verifyOriginIfPresent,
-} from '../../../packages/auth/index.js';
+} from '../../../../../packages/auth/index.js';
 
 const SENSITIVE_SCOPE_SET = new Set(SENSITIVE_SCOPES);
 

@@ -22,10 +22,10 @@ import {
   validateCreatePlaylistPayload,
   validateCreateUploadPayload,
   validateTrackPatchPayload,
-} from '../../../packages/contracts/index.js';
-import { sha256Hex } from '../../../packages/auth/index.js';
-import { artworkObjectKey, createStorageAdapter, mediaObjectKey } from '../../../packages/storage/index.js';
-import { checkUploadQuota, recordUsage } from './usage.js';
+} from '../../../../../packages/contracts/index.js';
+import { sha256Hex } from '../../../../../packages/auth/index.js';
+import { artworkObjectKey, createStorageAdapter, mediaObjectKey } from '../../../../../packages/storage/index.js';
+import { checkUploadQuota, recordUsage } from '../../domains/usage.js';
 
 const MAX_GC_ATTEMPTS = 5;
 const DURATION_WARN_TOLERANCE_MS = 2000;

@@ -14,21 +14,25 @@ import {
   createSliceEngine,
 } from './vendor/media-cache/index.js';
 
-const SHELL_CACHE_NAME = 'localify-shell-v10';
+const SHELL_CACHE_NAME = 'localify-shell-v11';
 
 const SHELL_ASSETS = [
   '/',
+  '/platform/audio-resume.js',
+  '/platform/media-session.js',
+  '/platform/viewport.js',
   '/ui/kit/base.css',
   '/ui/kit/coast.svg',
   '/ui/kit/controls.js',
-  '/ui/kit/dialogs.js',
   '/ui/kit/index.js',
-  '/ui/kit/library.css',
-  '/ui/kit/library.js',
-  '/ui/kit/player.css',
-  '/ui/kit/player.js',
-  '/ui/kit/settings.js',
-  '/ui/kit/upload.js',
+  '/ui/components/dialogs.js',
+  '/ui/components/navigation.js',
+  '/ui/features/library/library.css',
+  '/ui/features/library/view.js',
+  '/ui/features/player/player.css',
+  '/ui/features/player/view.js',
+  '/ui/features/settings/view.js',
+  '/ui/features/upload/helpers.js',
   '/app.js',
   '/manifest.webmanifest',
   '/apple-touch-icon.png',

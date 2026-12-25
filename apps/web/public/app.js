@@ -11,10 +11,10 @@ import {
 } from './vendor/media-cache/index.js';
 import {
   PLAYER_STATES,
-  createMediaSessionController,
   createPlayerEngine,
-  resumeAudio,
 } from './vendor/player/index.js';
+import { createMediaSessionController } from './platform/media-session.js';
+import { resumeAudio } from './platform/audio-resume.js';
 import {
   SYNC_STATES,
   createIndexedDbSyncStore,
@@ -22,16 +22,15 @@ import {
   createSyncEngine,
 } from './vendor/sync/index.js';
 
-import { mount, showView, selectTab, renderSyncStatus, bindNavigation } from './ui/kit/index.js';
-import { $, artworkUrl, fmtTime, showToast, status } from './ui/kit/controls.js';
+import { $, artworkUrl, fmtTime, showToast, status, mount, showView, selectTab, renderSyncStatus, bindNavigation } from './ui/kit/index.js';
 import {
   renderOffline, renderPersistence, fmtBytes, renderStats, renderDevices, renderPairing, setSwBadge, renderHealth, renderSession,
   renderStorageMeter, renderDownloadSummary, renderDownloads, selectedScopes,
-} from './ui/kit/settings.js';
-import { confirmAction, renderConflicts, showActions, showTrackEditor, showPlaylistEditor, showUploadModal } from './ui/kit/dialogs.js';
-import { inferAudioUploadInfo, probeAudioDurationMs, titleFromFilename, uploadTrackFromBrowser } from './ui/kit/upload.js';
-import { renderLibrary, renderPlaylists as drawPlaylists, showPlaylistChoices, updateDownload } from './ui/kit/library.js';
-import { bindSleepPresets, isPlaying, paintRange, renderPlayer as drawPlayer, renderSleepStatus, renderVolume, updateCacheBadge } from './ui/kit/player.js';
+} from './ui/features/settings/view.js';
+import { confirmAction, renderConflicts, showActions, showTrackEditor, showPlaylistEditor, showUploadModal } from './ui/components/dialogs.js';
+import { inferAudioUploadInfo, probeAudioDurationMs, titleFromFilename, uploadTrackFromBrowser } from './ui/features/upload/helpers.js';
+import { renderLibrary, renderPlaylists as drawPlaylists, showPlaylistChoices, updateDownload } from './ui/features/library/view.js';
+import { bindSleepPresets, isPlaying, paintRange, renderPlayer as drawPlayer, renderSleepStatus, renderVolume, updateCacheBadge } from './ui/features/player/view.js';
 
 mount();
 
