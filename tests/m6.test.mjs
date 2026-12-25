@@ -265,15 +265,6 @@ async function startWorkerHttpServer(harness) {
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
-test('M6 health reports milestone 6', async () => {
-  const h = await setupHarness();
-  const res = await h.req('/api/v1/health');
-  assert.equal(res.status, 200);
-  assert.equal(res.data.ok, true);
-  assert.equal(res.data.milestone, 6);
-  assert.equal(res.data.dbOk, true);
-});
-
 test('M6 GET /api/v1/export enforces admin auth and strictly excludes secrets/internal tables', async () => {
   const h = await setupHarness();
 

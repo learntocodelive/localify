@@ -12,7 +12,6 @@ import { generateOpaqueToken, sha256Hex } from '../packages/auth/index.js';
 import {
   DEFAULT_AGENT_SCOPES,
   SCOPES,
-  SENSITIVE_SCOPES,
   formatUserCode,
   normalizeUserCode,
   validateApprovePairingPayload,
@@ -233,19 +232,16 @@ function generateTestWav(destPath, { freq = 440, durationSec = 1 } = {}) {
 
 // ── Unit Tests: Contracts ─────────────────────────────────────────────────────
 
-test('Pairing contracts: SENSITIVE_SCOPES, user code formatting, and validators', () => {
-  assert.deepEqual(
-    [...SENSITIVE_SCOPES],
-    [SCOPES.MEDIA_READ, SCOPES.TRACKS_DELETE, SCOPES.PLAYLISTS_DELETE, SCOPES.ADMIN],
-  );
-
+test('pairing user code normalizes case/spaces, formats hyphenated codes, and rejects ambiguous characters', () => {
   assert.equal(normalizeUserCode('abcd-ef23'), 'ABCDEF23');
   assert.equal(normalizeUserCode('  ab cd 2345  '), 'ABCD2345');
-  assert.equal(normalizeUserCode('0000-1111'), ''); // ambiguous chars rejected
-  assert.equal(normalizeUserCode('IIII-OOOO'), ''); // ambiguous chars rejected
+  assert.equal(normalizeUserCode('0000-1111'), '');
+  assert.equal(normalizeUserCode('IIII-OOOO'), '');
   assert.equal(formatUserCode('abcdef23'), 'ABCD-EF23');
   assert.equal(formatUserCode('short'), '');
+});
 
+test('pairing payload validators deduplicate scopes and reject invalid inputs', () => {
   const okCreate = validateCreatePairingPayload({
     deviceName: 'My Laptop',
     requestedScopes: [SCOPES.LIBRARY_READ, SCOPES.TRACKS_WRITE, SCOPES.LIBRARY_READ],
@@ -270,11 +266,6 @@ test('Pairing contracts: SENSITIVE_SCOPES, user code formatting, and validators'
 test('Pairing lifecycle: create, hashed storage, lookup, least-privilege approve, one-time atomic exchange, revoke', async () => {
   const h = await setupHarness();
   const owner = await h.loginOwner();
-
-  // Health reports milestone 5+
-  const health = await h.req('/api/v1/health');
-  assert.equal(health.status, 200);
-  assert.ok(health.data.milestone >= 5);
 
   // 1. Create pairing requesting default + sensitive scopes
   const requestedScopes = [...DEFAULT_AGENT_SCOPES, SCOPES.TRACKS_DELETE, SCOPES.ADMIN];

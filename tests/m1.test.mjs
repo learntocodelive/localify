@@ -7,15 +7,17 @@ import { fileURLToPath } from 'node:url';
 import worker from '../apps/worker/src/index.js';
 import { checkUploadQuota, getUsageSnapshot } from '../apps/worker/src/usage.js';
 import { generateOpaqueToken, sha256Hex } from '../packages/auth/index.js';
-import { DEFAULT_AGENT_SCOPES, SCOPES } from '../packages/contracts/index.js';
+import { DEFAULT_AGENT_SCOPES } from '../packages/contracts/index.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const MIGRATION_SQL = fs.readFileSync(path.resolve(__dirname, '../migrations/0001_initial.sql'), 'utf8');
+const MIGRATION_1 = fs.readFileSync(path.resolve(__dirname, '../migrations/0001_initial.sql'), 'utf8');
+const MIGRATION_2 = fs.readFileSync(path.resolve(__dirname, '../migrations/0002_upload_details.sql'), 'utf8');
 
 /** Minimal Cloudflare D1-compatible wrapper around Node 24's built-in SQLite DatabaseSync. */
 function createD1Sqlite() {
   const sqlite = new DatabaseSync(':memory:');
-  sqlite.exec(MIGRATION_SQL);
+  sqlite.exec(MIGRATION_1);
+  sqlite.exec(MIGRATION_2);
 
   function wrapStatement(sql, params = []) {
     return {
@@ -147,10 +149,9 @@ test('health endpoint reports live DB and storage configuration', async () => {
   assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
 });
 
-test('recovery-key login, __Host-session cookie, CSRF protection, rotation, and logout', async () => {
+test('login rejects cross-origin requests and invalid recovery keys', async () => {
   const { env, recoveryKey } = await createTestEnv();
 
-  // Bad origin rejected
   const crossOrigin = await worker.fetch(
     new Request(`${ORIGIN}/api/v1/auth/login`, {
       method: 'POST',
@@ -161,7 +162,6 @@ test('recovery-key login, __Host-session cookie, CSRF protection, rotation, and 
   );
   assert.equal(crossOrigin.status, 403);
 
-  // Wrong recovery key -> 401 JSON
   const badLogin = await worker.fetch(
     new Request(`${ORIGIN}/api/v1/auth/login`, {
       method: 'POST',
@@ -171,8 +171,11 @@ test('recovery-key login, __Host-session cookie, CSRF protection, rotation, and 
     env,
   );
   assert.equal(badLogin.status, 401);
+});
 
-  // Valid login -> sets strict __Host-session cookie + CSRF token
+test('recovery-key login issues strict __Host-session cookie and rotates CSRF on session GET', async () => {
+  const { env, recoveryKey } = await createTestEnv();
+
   const loginRes = await worker.fetch(
     new Request(`${ORIGIN}/api/v1/auth/login`, {
       method: 'POST',
@@ -187,7 +190,6 @@ test('recovery-key login, __Host-session cookie, CSRF protection, rotation, and 
   assert.ok(loginBody.csrfToken);
   assert.equal(loginBody.session.name, 'iPhone Test');
 
-  // Session GET hydrates libraryId & rotates CSRF token
   const sessRes = await worker.fetch(
     new Request(`${ORIGIN}/api/v1/auth/session`, { headers: { cookie: cookie1 } }),
     env,
@@ -196,18 +198,20 @@ test('recovery-key login, __Host-session cookie, CSRF protection, rotation, and 
   const sessBody = await sessRes.json();
   assert.ok(sessBody.libraryId);
   assert.notEqual(sessBody.csrfToken, loginBody.csrfToken);
+});
 
-  // Logout without CSRF token -> 403
-  const noCsrf = await worker.fetch(
-    new Request(`${ORIGIN}/api/v1/auth/logout`, {
+test('re-login rotates presented session cookie and revokes old session', async () => {
+  const { env, recoveryKey } = await createTestEnv();
+  const login1 = await worker.fetch(
+    new Request(`${ORIGIN}/api/v1/auth/login`, {
       method: 'POST',
-      headers: { origin: ORIGIN, cookie: cookie1 },
+      headers: { origin: ORIGIN, 'content-type': 'application/json' },
+      body: JSON.stringify({ recoveryKey, deviceName: 'iPhone Test' }),
     }),
     env,
   );
-  assert.equal(noCsrf.status, 403);
+  const cookie1 = cookieFromSetCookie(login1);
 
-  // Re-login presenting cookie1 rotates it (revoking old session)
   const login2 = await worker.fetch(
     new Request(`${ORIGIN}/api/v1/auth/login`, {
       method: 'POST',
@@ -216,26 +220,30 @@ test('recovery-key login, __Host-session cookie, CSRF protection, rotation, and 
     }),
     env,
   );
-  const cookie2 = cookieFromSetCookie(login2);
-  const login2Body = await login2.json();
+  assert.equal(login2.status, 200);
+  cookieFromSetCookie(login2);
 
   const oldSessCheck = await worker.fetch(
     new Request(`${ORIGIN}/api/v1/auth/session`, { headers: { cookie: cookie1 } }),
     env,
   );
   assert.equal(oldSessCheck.status, 401);
+});
 
-  // List devices & verify revoke endpoint works with CSRF
-  const devicesRes = await worker.fetch(
-    new Request(`${ORIGIN}/api/v1/devices`, { headers: { cookie: cookie2 } }),
+test('device list and revoke work with CSRF enforcement', async () => {
+  const { env, recoveryKey } = await createTestEnv();
+  const loginA = await worker.fetch(
+    new Request(`${ORIGIN}/api/v1/auth/login`, {
+      method: 'POST',
+      headers: { origin: ORIGIN, 'content-type': 'application/json' },
+      body: JSON.stringify({ recoveryKey, deviceName: 'Laptop Test' }),
+    }),
     env,
   );
-  assert.equal(devicesRes.status, 200);
-  const { devices } = await devicesRes.json();
-  assert.equal(devices.length, 2);
+  const cookieA = cookieFromSetCookie(loginA);
+  const bodyA = await loginA.json();
 
-  // Create a 3rd session and revoke it via DELETE /api/v1/devices/:id
-  const login3 = await worker.fetch(
+  const loginB = await worker.fetch(
     new Request(`${ORIGIN}/api/v1/auth/login`, {
       method: 'POST',
       headers: { origin: ORIGIN, 'content-type': 'application/json' },
@@ -243,27 +251,58 @@ test('recovery-key login, __Host-session cookie, CSRF protection, rotation, and 
     }),
     env,
   );
-  const cookie3 = cookieFromSetCookie(login3);
-  const login3Body = await login3.json();
+  const cookieB = cookieFromSetCookie(loginB);
+  const bodyB = await loginB.json();
+
+  const devicesRes = await worker.fetch(
+    new Request(`${ORIGIN}/api/v1/devices`, { headers: { cookie: cookieA } }),
+    env,
+  );
+  assert.equal(devicesRes.status, 200);
+  assert.equal((await devicesRes.json()).devices.length, 2);
+
   const revokeRes = await worker.fetch(
-    new Request(`${ORIGIN}/api/v1/devices/${login3Body.session.id}`, {
+    new Request(`${ORIGIN}/api/v1/devices/${bodyB.session.id}`, {
       method: 'DELETE',
-      headers: { origin: ORIGIN, cookie: cookie2, 'x-csrf-token': login2Body.csrfToken },
+      headers: { origin: ORIGIN, cookie: cookieA, 'x-csrf-token': bodyA.csrfToken },
     }),
     env,
   );
   assert.equal(revokeRes.status, 200);
+
   const afterRevoke = await worker.fetch(
-    new Request(`${ORIGIN}/api/v1/auth/session`, { headers: { cookie: cookie3 } }),
+    new Request(`${ORIGIN}/api/v1/auth/session`, { headers: { cookie: cookieB } }),
     env,
   );
   assert.equal(afterRevoke.status, 401);
+});
 
-  // Logout with valid Origin + CSRF succeeds and clears cookie
+test('logout requires CSRF token, clears cookie, and revokes session', async () => {
+  const { env, recoveryKey } = await createTestEnv();
+  const loginRes = await worker.fetch(
+    new Request(`${ORIGIN}/api/v1/auth/login`, {
+      method: 'POST',
+      headers: { origin: ORIGIN, 'content-type': 'application/json' },
+      body: JSON.stringify({ recoveryKey, deviceName: 'Laptop Test' }),
+    }),
+    env,
+  );
+  const cookie = cookieFromSetCookie(loginRes);
+  const { csrfToken } = await loginRes.json();
+
+  const noCsrf = await worker.fetch(
+    new Request(`${ORIGIN}/api/v1/auth/logout`, {
+      method: 'POST',
+      headers: { origin: ORIGIN, cookie },
+    }),
+    env,
+  );
+  assert.equal(noCsrf.status, 403);
+
   const logoutRes = await worker.fetch(
     new Request(`${ORIGIN}/api/v1/auth/logout`, {
       method: 'POST',
-      headers: { origin: ORIGIN, cookie: cookie2, 'x-csrf-token': login2Body.csrfToken },
+      headers: { origin: ORIGIN, cookie, 'x-csrf-token': csrfToken },
     }),
     env,
   );
@@ -271,7 +310,7 @@ test('recovery-key login, __Host-session cookie, CSRF protection, rotation, and 
   assert.match(logoutRes.headers.get('set-cookie') || '', /Max-Age=0/);
 
   const afterLogout = await worker.fetch(
-    new Request(`${ORIGIN}/api/v1/auth/session`, { headers: { cookie: cookie2 } }),
+    new Request(`${ORIGIN}/api/v1/auth/session`, { headers: { cookie } }),
     env,
   );
   assert.equal(afterLogout.status, 401);
@@ -423,6 +462,4 @@ test('quota guard warns at 80%, blocks at 90% (507), and fails closed on D1 erro
   assert.equal(failClosed.allowed, false);
   assert.equal(failClosed.status, 503);
   assert.equal(failClosed.code, 'USAGE_UNAVAILABLE');
-
-  assert.ok(SCOPES.LIBRARY_READ);
 });

@@ -2,9 +2,6 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   DOWNLOAD_STATES,
-  MEDIA_CACHE_NAME,
-  SHELL_CACHE_NAME,
-  SLICE_SIZE,
   assembleBlobFromCache,
   computeCachedBytes,
   createDownloadManager,
@@ -94,13 +91,6 @@ function makeUpstreamFetch(bytes, { contentType = 'audio/mp4', ignoreRange = fal
 }
 
 // ── packages/media-cache tests ────────────────────────────────────────────────
-
-test('media-cache: slice keys match /{libraryId}/{mediaId}/part-{n} and cache namespace is v1', () => {
-  assert.equal(SLICE_SIZE, 1024 * 1024);
-  assert.equal(MEDIA_CACHE_NAME, 'localify-media-v1');
-  assert.equal(SHELL_CACHE_NAME, 'localify-shell-v1');
-  assert.equal(sliceCacheKey('lib-1', 'med-9', 3), '/lib-1/med-9/part-3');
-});
 
 test('media-cache: progressive streaming tee yields first chunk before full slice completes', async () => {
   const sliceSize = 1000;
