@@ -2,7 +2,7 @@
  * Localify v1 Service Worker (ES module).
  * - Serves synthetic HTTP 206 over 1 MiB immutable Cache Storage slices for `/local-media/*`.
  * - Caches authenticated cover art under `/api/v1/artwork/*` in a separate artwork cache.
- * - Strictly separates app-shell cache (`localify-shell-v3`) from music/artwork caches so
+ * - Strictly separates app-shell cache (`localify-shell-v4`) from music/artwork caches so
  *   app updates never wipe downloaded songs.
  * - Does NOT precache `/index.html` (Cloudflare Static Assets 307-redirects `/index.html` -> `/`).
  */
@@ -14,7 +14,7 @@ import {
   createSliceEngine,
 } from './vendor/media-cache/index.js';
 
-const SHELL_CACHE_NAME = 'localify-shell-v3';
+const SHELL_CACHE_NAME = 'localify-shell-v4';
 
 const SHELL_ASSETS = [
   '/',
@@ -28,6 +28,7 @@ const SHELL_ASSETS = [
   '/vendor/player/autoplay.js',
   '/vendor/player/sleep-timer.js',
   '/vendor/player/media-session.js',
+  '/vendor/player/audio-resume.js',
   '/vendor/sync/index.js',
   '/vendor/sync/store.js',
   '/vendor/sync/engine.js',

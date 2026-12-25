@@ -20,7 +20,7 @@ const MAPPINGS = [
   {
     from: path.join(ROOT_DIR, 'packages', 'player'),
     to: path.join(VENDOR_DIR, 'player'),
-    files: ['index.js', 'autoplay.js', 'sleep-timer.js', 'media-session.js'],
+    files: ['index.js', 'autoplay.js', 'sleep-timer.js', 'media-session.js', 'audio-resume.js'],
   },
   {
     from: path.join(ROOT_DIR, 'packages', 'sync'),

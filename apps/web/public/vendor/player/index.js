@@ -8,6 +8,7 @@
 import { extractMoods, pickAutoplayNext, scoreAutoplayCandidate } from './autoplay.js';
 import { createMediaSessionController } from './media-session.js';
 import { createSleepTimer, SLEEP_PRESET_MINUTES } from './sleep-timer.js';
+export { resumeAudio } from './audio-resume.js';
 
 export {
   createMediaSessionController,
@@ -21,6 +22,7 @@ export {
 export const PLAYER_STATES = Object.freeze({
   IDLE: 'IDLE',
   PREPARING: 'PREPARING',
+  RESUMING: 'RESUMING',
   BUFFERING: 'BUFFERING',
   PLAYING: 'PLAYING',
   PAUSED: 'PAUSED',
@@ -92,7 +94,7 @@ export function shuffleQueue(items, preserveItem = null, rng = Math.random) {
  * @param {(track: object) => boolean} [options.isTrackCached]
  * @param {(track: object, ctx: { generation: number, startTime: number, autoplay: boolean }) => Promise<{ ok?: boolean, status?: string, error?: string, duration?: number }>} [options.loadAndPlay]
  * @param {() => Promise<void> | void} [options.pauseMedia]
- * @param {() => Promise<void> | void} [options.resumeMedia]
+ * @param {(signal: AbortSignal) => Promise<void> | void} [options.resumeMedia]
  * @param {(seconds: number) => Promise<void> | void} [options.seekMedia]
  * @param {() => void} [options.stopMedia]
  * @param {(snapshot: object) => void} [options.onChange]
@@ -127,7 +129,14 @@ export function createPlayerEngine({
   let recentTrackIds = [];
   let error = null;
   let generation = 0;
+  let pendingResume = null;
   let lastPersistAt = 0;
+
+  function cancelTransition() {
+    generation += 1;
+    pendingResume?.abort();
+    pendingResume = null;
+  }
 
   const trackMap = new Map();
 
@@ -288,7 +297,7 @@ export function createPlayerEngine({
         ? track.duration
         : 0;
 
-    generation += 1;
+    cancelTransition();
     const myGen = generation;
     recordRecent(targetId);
     setState(PLAYER_STATES.PREPARING, null);
@@ -341,22 +350,32 @@ export function createPlayerEngine({
 
   async function play() {
     if (state === PLAYER_STATES.PLAYING) return { ok: true };
+    if (state === PLAYER_STATES.RESUMING) return { ok: false, pending: true };
     if (state === PLAYER_STATES.PAUSED || state === PLAYER_STATES.NEEDS_USER_GESTURE || state === PLAYER_STATES.WAITING_FOR_NETWORK) {
       const myGen = generation;
+      const controller = new AbortController();
+      pendingResume = controller;
+      setState(PLAYER_STATES.RESUMING, null);
       try {
-        await resumeMedia();
+        await resumeMedia(controller.signal);
         if (myGen !== generation) return { ok: false, stale: true };
         setState(PLAYER_STATES.PLAYING, null);
         persistState(true);
         return { ok: true };
       } catch (err) {
         if (myGen !== generation) return { ok: false, stale: true };
+        if (err?.name === 'PlaybackStalledError' || err?.name === 'AbortError') {
+          setState(PLAYER_STATES.PAUSED, err.name === 'PlaybackStalledError' ? err.message : null);
+          return { ok: false, status: 'paused' };
+        }
         if (err?.name === 'NotAllowedError') {
           setState(PLAYER_STATES.NEEDS_USER_GESTURE, 'Tap Play to allow audio playback.');
           return { ok: false, status: 'needs-gesture' };
         }
         setState(PLAYER_STATES.ERROR, err?.message || 'Could not resume playback.');
         return { ok: false, error: err?.message };
+      } finally {
+        if (pendingResume === controller) pendingResume = null;
       }
     }
     const id = currentTrackId() || queue[0] || getLibraryTracks()[0]?.id;
@@ -367,7 +386,7 @@ export function createPlayerEngine({
   }
 
   function pause() {
-    generation += 1; // Cancel any in-flight PREPARING transition from unexpectedly starting playback
+    cancelTransition();
     if (state === PLAYER_STATES.IDLE) return;
     try {
       pauseMedia();
@@ -379,7 +398,7 @@ export function createPlayerEngine({
   }
 
   function togglePlayPause() {
-    if (state === PLAYER_STATES.PLAYING || state === PLAYER_STATES.BUFFERING || state === PLAYER_STATES.PREPARING) {
+    if (state === PLAYER_STATES.PLAYING || state === PLAYER_STATES.BUFFERING || state === PLAYER_STATES.PREPARING || state === PLAYER_STATES.RESUMING) {
       pause();
       return { playing: false };
     }
@@ -388,7 +407,7 @@ export function createPlayerEngine({
   }
 
   function stop() {
-    generation += 1;
+    cancelTransition();
     currentTime = 0;
     try {
       stopMedia();
@@ -433,6 +452,7 @@ export function createPlayerEngine({
   }
 
   function notifyError(err) {
+    if (pendingResume) cancelTransition();
     if (err?.code === 'OFFLINE_SLICE_MISS' || err?.status === 503 || isOfflineOnly()) {
       setState(PLAYER_STATES.WAITING_FOR_NETWORK, err?.message || 'Waiting for network connection.');
     } else {
@@ -621,7 +641,7 @@ export function createPlayerEngine({
   }
 
   function dispose() {
-    generation += 1;
+    cancelTransition();
     sleepTimer.dispose();
   }
 

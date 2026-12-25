@@ -13,6 +13,8 @@ export function createMediaSessionController({
   const session = nav?.mediaSession || null;
   const supported = Boolean(session);
   let lastPositionUpdateAt = 0;
+  let lastMetadataKey = null;
+  let lastPlaybackState = null;
 
   function safeSetHandler(action, handler) {
     if (!supported) return;
@@ -50,23 +52,20 @@ export function createMediaSessionController({
 
   function updateMetadata(track) {
     if (!supported || !MediaMetadataCtor) return;
-    if (!track) {
-      session.metadata = null;
-      return;
-    }
-    const artworkUrl = resolveArtworkUrl(track);
-    const artwork = artworkUrl
-      ? [
-          { src: artworkUrl, sizes: '512x512', type: artworkUrl.endsWith('.svg') ? 'image/svg+xml' : 'image/webp' },
-        ]
-      : [];
     try {
-      session.metadata = new MediaMetadataCtor({
+      // Replacing MediaMetadata makes the lock screen reload even identical artwork.
+      // Compare the displayed fields as sync can edit a track without changing its ID.
+      const src = track && resolveArtworkUrl(track);
+      const key = track ? JSON.stringify([track.id, track.title, track.artist, track.album, src]) : null;
+      if (key === lastMetadataKey) return;
+      session.metadata = track ? new MediaMetadataCtor({
         title: track.title || 'Untitled Track',
         artist: track.artist || 'Unknown Artist',
         album: track.album || 'Localify',
-        artwork,
-      });
+        artwork: src ? [{ src, sizes: '512x512', type: src.endsWith('.svg') ? 'image/svg+xml' : 'image/webp' }] : [],
+      }) : null;
+      lastMetadataKey = key;
+      lastPositionUpdateAt = 0;
     } catch {
       // Ignore metadata errors on older browsers
     }
@@ -74,13 +73,13 @@ export function createMediaSessionController({
 
   function updatePlaybackState(state) {
     if (!supported) return;
-    if (state === 'PLAYING' || state === 'BUFFERING' || state === 'PREPARING' || state === 'ADVANCING') {
-      session.playbackState = 'playing';
-    } else if (state === 'PAUSED') {
-      session.playbackState = 'paused';
-    } else {
-      session.playbackState = 'none';
-    }
+    const next = ['PLAYING', 'BUFFERING', 'PREPARING', 'ADVANCING'].includes(state)
+      ? 'playing'
+      : ['PAUSED', 'RESUMING', 'NEEDS_USER_GESTURE'].includes(state) ? 'paused' : 'none';
+    if (lastPlaybackState === next) return;
+    session.playbackState = next;
+    lastPlaybackState = next;
+    lastPositionUpdateAt = 0;
   }
 
   function updatePosition({ currentTime, duration, playbackRate = 1 }, force = false) {

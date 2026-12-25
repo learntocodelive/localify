@@ -14,6 +14,7 @@ import {
   REPEAT_MODES,
   createMediaSessionController,
   createPlayerEngine,
+  resumeAudio,
 } from './vendor/player/index.js';
 import {
   SYNC_STATES,
@@ -449,7 +450,6 @@ const player = createPlayerEngine({
       if (generation !== loadGeneration) {
         return { ok: false, stale: true };
       }
-      mediaSession.updateMetadata(track);
       return { ok: true, duration: Number.isFinite(audio.duration) ? audio.duration : undefined };
     } catch (err) {
       if (generation !== loadGeneration) {
@@ -468,9 +468,10 @@ const player = createPlayerEngine({
     }
   },
   pauseMedia: () => {
+    loadGeneration = 0;
     audio.pause();
   },
-  resumeMedia: async () => {
+  resumeMedia: async (signal) => {
     const st = player.getState();
     if (!audio.src && st.currentTrack) {
       const res = await player.playTrack(st.currentTrack, { startTime: st.currentTime });
@@ -481,7 +482,7 @@ const player = createPlayerEngine({
       }
       return;
     }
-    await audio.play();
+    await resumeAudio(audio, signal);
   },
   seekMedia: (sec) => {
     if (audio.readyState >= 1 && Number.isFinite(sec)) {
@@ -489,6 +490,7 @@ const player = createPlayerEngine({
     }
   },
   stopMedia: () => {
+    loadGeneration = 0;
     audio.pause();
     audio.removeAttribute('src');
     audio.load();
@@ -497,9 +499,7 @@ const player = createPlayerEngine({
   onChange: (snap) => {
     renderPlayer(snap);
     mediaSession.updatePlaybackState(snap.state);
-    if (snap.currentTrack) {
-      mediaSession.updateMetadata(snap.currentTrack);
-    }
+    mediaSession.updateMetadata(snap.state === PLAYER_STATES.IDLE ? null : snap.currentTrack);
   },
   onSleepExpire: ({ reason }) => {
     showToast(reason === 'end-of-track' ? 'Sleep timer: paused at end of track' : 'Sleep timer expired — paused');
@@ -533,6 +533,15 @@ audio.addEventListener('loadedmetadata', () => {
 
 audio.addEventListener('waiting', () => player.notifyBuffering(true));
 audio.addEventListener('playing', () => player.notifyBuffering(false));
+audio.addEventListener('pause', () => {
+  // Native interruptions can bypass the Media Session pause handler. Ignore
+  // queued pause events from a source change, a recovery cycle or natural end.
+  if (!audio.paused || audio.ended || audio.error) return;
+  const state = player.getState().state;
+  if (state === PLAYER_STATES.PLAYING || state === PLAYER_STATES.BUFFERING) {
+    player.pause();
+  }
+});
 audio.addEventListener('ended', () => {
   player.handleTrackEnded().catch(() => {});
 });
@@ -1123,14 +1132,16 @@ function renderSheetCacheBadge() {
 
 function renderPlayer(snap) {
   const track = snap.currentTrack;
-  const isPlaying = snap.state === PLAYER_STATES.PLAYING || snap.state === PLAYER_STATES.PREPARING || snap.state === PLAYER_STATES.BUFFERING;
+  const isPlaying = snap.state === PLAYER_STATES.PLAYING || snap.state === PLAYER_STATES.PREPARING
+    || snap.state === PLAYER_STATES.BUFFERING || snap.state === PLAYER_STATES.RESUMING;
 
   // Mini bar
   $('mini-title').textContent = track ? track.title || 'Untitled Track' : 'Nothing playing';
   $('mini-artist').textContent = track
     ? track.artist || 'Unknown Artist'
     : 'Select a track to start listening';
-  $('mini-art').src = track ? safeArtworkUrl(track) : '/icon.svg';
+  const cover = safeArtworkUrl(track);
+  if ($('mini-art').getAttribute('src') !== cover) $('mini-art').src = cover;
   $('mini-play-btn').textContent = isPlaying ? '❚❚' : '▶';
 
   const pct = snap.duration > 0 ? Math.min(100, (snap.currentTime / snap.duration) * 100) : 0;
@@ -1148,7 +1159,7 @@ function renderPlayer(snap) {
           : 'accent'
   }`;
 
-  $('sheet-cover').src = track ? safeArtworkUrl(track) : '/icon.svg';
+  if ($('sheet-cover').getAttribute('src') !== cover) $('sheet-cover').src = cover;
   $('sheet-title').textContent = track ? track.title || 'Untitled Track' : 'Nothing playing';
   $('sheet-artist').textContent = track
     ? [track.artist || 'Unknown Artist', track.album].filter(Boolean).join(' · ')

@@ -19,6 +19,7 @@ import {
   createPlayerEngine,
   createSleepTimer,
   pickAutoplayNext,
+  resumeAudio,
   shuffleQueue,
 } from '../packages/player/index.js';
 
@@ -683,4 +684,148 @@ test('player: media-session wrapper wires handlers and throttles setPositionStat
 
   ctrl.updatePosition({ currentTime: 12, duration: 100 }, true); // forced
   assert.equal(posCalls.length, 2);
+});
+
+test('media session: progress and sync do not republish the same artwork or playback state', () => {
+  const metadata = [];
+  const states = [];
+  const session = {
+    set metadata(value) { metadata.push(value); },
+    set playbackState(value) { states.push(value); },
+  };
+  const ctrl = createMediaSessionController({
+    nav: { mediaSession: session },
+    MediaMetadataCtor: class { constructor(init) { Object.assign(this, init); } },
+    resolveArtworkUrl: track => track.artwork_id || '/icon.svg',
+  });
+  const track = { id: 't1', title: 'Song' };
+  for (let i = 0; i < 100; i++) {
+    ctrl.updateMetadata({ ...track });
+    ctrl.updatePlaybackState(i === 0 ? 'PREPARING' : 'PLAYING');
+  }
+  assert.equal(metadata.length, 1);
+  assert.equal(metadata[0].artwork[0].src, '/icon.svg');
+  ctrl.updatePlaybackState('PAUSED');
+  ctrl.updatePlaybackState('RESUMING');
+  ctrl.updatePlaybackState('PLAYING');
+  assert.deepEqual(states, ['playing', 'paused', 'playing']);
+  ctrl.updateMetadata({ ...track, artwork_id: 'cover' });
+  ctrl.updateMetadata({ ...track, artwork_id: 'cover', title: 'Updated' });
+  ctrl.updateMetadata(null);
+  ctrl.updateMetadata(null);
+  assert.equal(metadata.length, 4);
+  assert.equal(metadata[1].artwork[0].src, 'cover');
+  assert.equal(metadata[2].title, 'Updated');
+  assert.equal(metadata[3], null);
+});
+
+async function pausedPlayer(t) {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const audio = Object.assign(new EventTarget(), {
+    currentTime: 12, readyState: 4, paused: true, attempts: 0,
+    async play() {
+      this.paused = false;
+      this.attempts++;
+      this.dispatchEvent(new Event('playing'));
+    },
+    pause() { this.paused = true; },
+    advance() {
+      this.currentTime += 0.25;
+      this.dispatchEvent(new Event('timeupdate'));
+    },
+  });
+  const player = createPlayerEngine({
+    getLibraryTracks: () => SAMPLE_TRACKS,
+    pauseMedia: () => audio.pause(),
+    resumeMedia: signal => resumeAudio(audio, signal),
+  });
+  t.after(() => player.dispose());
+  await player.playTrack('t1', { queueTracks: SAMPLE_TRACKS, startTime: 12 });
+  player.pause();
+  return { player, audio };
+}
+
+test('resume: a resolved play and playing event with a frozen clock need one retry', async t => {
+  const { player, audio } = await pausedPlayer(t);
+  t.mock.timers.tick(31000);
+  const result = player.play();
+  await Promise.resolve();
+  assert.equal(player.getState().state, PLAYER_STATES.RESUMING);
+  assert.equal(audio.attempts, 1);
+  t.mock.timers.tick(1500);
+  assert.equal(audio.attempts, 2);
+  assert.equal(audio.currentTime, 12);
+  audio.advance();
+  assert.equal((await result).ok, true);
+  assert.equal(player.getState().state, PLAYER_STATES.PLAYING);
+  t.mock.timers.tick(30000);
+  assert.equal(audio.attempts, 2);
+  assert.equal(audio.paused, false);
+});
+
+test('resume: normal playback and slow buffering do not trigger a retry', async t => {
+  const { player, audio } = await pausedPlayer(t);
+  const first = player.play();
+  audio.advance();
+  assert.equal((await first).ok, true);
+  player.pause();
+  audio.readyState = 2;
+  const second = player.play();
+  t.mock.timers.tick(5000);
+  assert.equal(audio.attempts, 2);
+  audio.readyState = 4;
+  audio.advance();
+  assert.equal((await second).ok, true);
+  t.mock.timers.tick(20000);
+  assert.equal(audio.attempts, 2);
+});
+
+test('resume: pause, stop, and next cancel pending recovery even when play never settles', async t => {
+  const { player, audio } = await pausedPlayer(t);
+  audio.play = () => {
+    audio.attempts++;
+    return new Promise(() => {});
+  };
+  for (const method of ['pause', 'stop', 'next']) {
+    if (player.getState().state === PLAYER_STATES.IDLE) await player.playTrack('t1');
+    player.pause();
+    const result = player.play();
+    await player[method]();
+    assert.equal((await result).stale, true);
+    t.mock.timers.tick(30000);
+  }
+  assert.equal(audio.attempts, 3);
+  assert.equal(player.getState().currentTrackId, 't2');
+});
+
+test('resume: persistent stalls return to paused and gesture errors do not retry', async t => {
+  const { player, audio } = await pausedPlayer(t);
+  const result = player.play();
+  t.mock.timers.tick(1500);
+  t.mock.timers.tick(1500);
+  assert.equal((await result).ok, false);
+  assert.equal(audio.paused, true);
+  assert.equal(player.getState().state, PLAYER_STATES.PAUSED);
+  assert.match(player.getState().error, /stalled/);
+  audio.play = async () => { throw new DOMException('Denied', 'NotAllowedError'); };
+  assert.equal((await player.play()).status, 'needs-gesture');
+  t.mock.timers.tick(30000);
+  assert.equal(player.getState().state, PLAYER_STATES.NEEDS_USER_GESTURE);
+});
+
+test('resume: ignore a queued old pause but respect a new native interruption', async t => {
+  const { player, audio } = await pausedPlayer(t);
+  const result = player.play();
+  audio.paused = true;
+  audio.dispatchEvent(new Event('pause'));
+  await Promise.resolve();
+  assert.equal(player.getState().state, PLAYER_STATES.RESUMING);
+  audio.paused = false;
+  audio.dispatchEvent(new Event('play'));
+  audio.paused = true;
+  audio.dispatchEvent(new Event('pause'));
+  assert.equal((await result).status, 'paused');
+  t.mock.timers.tick(30000);
+  assert.equal(audio.attempts, 1);
+  assert.equal(player.getState().state, PLAYER_STATES.PAUSED);
 });
