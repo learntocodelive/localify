@@ -42,7 +42,7 @@ main > section { animation: enter var(--ease); }
 #tab-offline h1, #tab-account h1 { margin-block: 12px; }
 .landscape {
   background: linear-gradient(90deg,#f1eada 0% 43%,#f1eada00 67%),
-    url(coast.svg) right center / auto 100% no-repeat, #f1eada;
+    url(/ui/kit/coast.svg) right center / auto 100% no-repeat, #f1eada;
   border-radius: 22px; overflow: hidden; position: relative; isolation: isolate;
   display: flex; align-items: center; min-height: clamp(214px, 19vw, 288px);
 }
@@ -118,7 +118,7 @@ main > section { animation: enter var(--ease); }
   .track-grid { grid-template-columns: 36px minmax(0,1.6fr) minmax(0,1fr) 54px 44px 44px; padding: 0; }
   .track-main { grid-template-columns: 36px 44px 1fr; }
   .collection { width: 72%; }
-  .landscape { background-image: linear-gradient(90deg,#f1eada 0% 31%,#f1eada00 75%), url(coast.svg); }
+  .landscape { background-image: linear-gradient(90deg,#f1eada 0% 31%,#f1eada00 75%), url(/ui/kit/coast.svg); }
 }
 @media (max-width: 900px) {
   .album { display: none; }

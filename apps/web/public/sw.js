@@ -14,7 +14,7 @@ import {
   createSliceEngine,
 } from './vendor/media-cache/index.js';
 
-const SHELL_CACHE_NAME = 'localify-shell-v11';
+const SHELL_CACHE_NAME = 'localify-shell-v12';
 
 const SHELL_ASSETS = [
   '/',
