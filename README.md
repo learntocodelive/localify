@@ -53,6 +53,14 @@ pnpm run setup --from 3   # Re-run starting at step 3
 pnpm run setup:reset      # Clear local .localify/ state (does not delete cloud resources)
 ```
 
+## Using the player
+
+Select a song to play it or use **Play all** or **Shuffle** for the current playlist or search results. Select the artwork in the bottom bar to open the queue, autoplay settings and sleep timer. The **Downloads** tab controls offline playback and storage.
+
+Press `/` to search. When a control or dialog doesn't have focus, press `Space` to play or pause and `←` or `→` to seek five seconds. Press `Escape` to dismiss a dialog.
+
+The [UI kit](apps/web/public/ui/kit/) contains the views, controls, icons and styles. Add new runtime assets to `SHELL_ASSETS` in [the service worker](apps/web/public/sw.js) and bump the shell version when changing the offline bundle.
+
 ## Pairing an AI Agent or CLI
 
 Never paste your owner recovery key into chat or give it to an agent. Pair a least-privilege agent token instead:
@@ -65,7 +73,7 @@ pnpm run cli doctor --json
 pnpm run cli pair https://<your-instance>.workers.dev --name "My Agent" --json
 ```
 
-Open the printed URL (or **Account → Pair Agent / CLI** in the Localify web app), review the requested scopes, and approve. The token is saved locally to `~/.config/localify/credentials.json` (`0600`).
+Open the printed URL (or **Account → Pair an agent** in the Localify web app), review the requested scopes, and approve. The token is saved locally to `~/.config/localify/credentials.json` (`0600`).
 
 For AI coding agents, point them at [skills/music-library/SKILL.md](skills/music-library/SKILL.md).
 

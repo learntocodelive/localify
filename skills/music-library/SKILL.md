@@ -26,7 +26,7 @@ Use `music-cli` (always with `--json`) to inspect, import, tag, and curate a sel
    ```bash
    music-cli pair https://<your-instance> --name "Agent Name" --json
    ```
-   Show the user the `userCode` (`XXXX-XXXX`) and `verificationUrl` printed on stderr. The owner approves it in the Localify web app under **Account → Pair Agent / CLI**.
+   Show the user the `userCode` (`XXXX-XXXX`) and `verificationUrl` printed on stderr. The owner approves it in the Localify web app under **Account → Pair an agent**.
 
 3. **Dry-run before importing**:
    ```bash

@@ -2,7 +2,7 @@
  * Localify v1 Service Worker (ES module).
  * - Serves synthetic HTTP 206 over 1 MiB immutable Cache Storage slices for `/local-media/*`.
  * - Caches authenticated cover art under `/api/v1/artwork/*` in a separate artwork cache.
- * - Strictly separates app-shell cache (`localify-shell-v4`) from music/artwork caches so
+ * - Strictly separates the app-shell cache from music/artwork caches so
  *   app updates never wipe downloaded songs.
  * - Does NOT precache `/index.html` (Cloudflare Static Assets 307-redirects `/index.html` -> `/`).
  */
@@ -14,14 +14,28 @@ import {
   createSliceEngine,
 } from './vendor/media-cache/index.js';
 
-const SHELL_CACHE_NAME = 'localify-shell-v4';
+const SHELL_CACHE_NAME = 'localify-shell-v8';
 
 const SHELL_ASSETS = [
   '/',
-  '/styles.css',
+  '/ui/kit/base.css',
+  '/ui/kit/coast.svg',
+  '/ui/kit/controls.js',
+  '/ui/kit/dialogs.js',
+  '/ui/kit/index.js',
+  '/ui/kit/library.css',
+  '/ui/kit/library.js',
+  '/ui/kit/player.css',
+  '/ui/kit/player.js',
+  '/ui/kit/settings.js',
   '/app.js',
   '/manifest.webmanifest',
+  '/apple-touch-icon.png',
   '/icon.svg',
+  '/icon-64.png',
+  '/icon-192.png',
+  '/icon-512.png',
+  '/icon-maskable.png',
   '/vendor/media-cache/index.js',
   '/vendor/media-cache/download-manager.js',
   '/vendor/player/index.js',
@@ -67,7 +81,7 @@ self.addEventListener('install', (event) => {
   event.waitUntil(
     (async () => {
       const cache = await caches.open(SHELL_CACHE_NAME);
-      await cache.addAll(SHELL_ASSETS).catch(() => {});
+      await cache.addAll(SHELL_ASSETS);
       await self.skipWaiting();
     })(),
   );

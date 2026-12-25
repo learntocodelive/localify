@@ -17,7 +17,7 @@
     "setup:reset": "node scripts/setup.mjs --reset",
     "web:sync": "node scripts/sync-web-vendor.mjs",
     "cli": "node apps/cli/src/index.js",
-    "test": "node --test tests/m1.test.mjs tests/m2.test.mjs tests/m3.test.mjs tests/m4.test.mjs tests/m5.test.mjs tests/m6.test.mjs prototypes/m0/test/range-core.test.mjs",
+    "test": "node --test tests/m1.test.mjs tests/m2.test.mjs tests/m3.test.mjs tests/m4.test.mjs tests/m5.test.mjs tests/m6.test.mjs tests/ui.test.mjs prototypes/m0/test/range-core.test.mjs",
     "m1:test": "node --test tests/m1.test.mjs",
     "m2:test": "node --test tests/m2.test.mjs",
     "m3:test": "node --test tests/m3.test.mjs",
