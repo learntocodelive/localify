@@ -225,8 +225,30 @@ export const ALLOWED_AUDIO_MIMES = new Set([
   'audio/m4a',
   'audio/x-m4a',
   'audio/aac',
+  'audio/x-aac',
   'audio/mpeg',
+  'audio/mp3',
+  'audio/wav',
+  'audio/x-wav',
+  'audio/wave',
+  'audio/flac',
+  'audio/x-flac',
+  'audio/ogg',
+  'audio/opus',
+  'audio/webm',
 ]);
+
+export function audioExtFromMime(mime) {
+  const m = String(mime || '').toLowerCase().split(';')[0].trim();
+  if (m === 'audio/mpeg' || m === 'audio/mp3') return 'mp3';
+  if (m === 'audio/aac' || m === 'audio/x-aac') return 'aac';
+  if (m === 'audio/wav' || m === 'audio/x-wav' || m === 'audio/wave') return 'wav';
+  if (m === 'audio/flac' || m === 'audio/x-flac') return 'flac';
+  if (m === 'audio/ogg') return 'ogg';
+  if (m === 'audio/opus') return 'opus';
+  if (m === 'audio/webm') return 'webm';
+  return 'm4a';
+}
 
 export const ALLOWED_ARTWORK_MIMES = new Set(['image/webp']);
 

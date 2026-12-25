@@ -1,4 +1,4 @@
-import { $, action, button, fmtTime, icon, node, setArt, setTool, showToast, tool, trackCount } from './controls.js';
+import { $, action, button, fmtBytes, fmtTime, icon, node, setArt, setTool, showToast, tool, trackCount } from './controls.js';
 
 export const library = `
 <section id="tab-library">
@@ -18,6 +18,7 @@ export const library = `
     <div class="row">
       ${tool('edit-playlist-btn', 'Edit playlist', 'edit')}
       ${tool('delete-playlist-btn', 'Delete playlist', 'trash')}
+      ${button('upload-song-btn', 'Upload', 'upload', 'plain')}
       ${button('download-all-btn', 'Download all', 'download', 'plain')}
     </div>
   </div>
@@ -90,16 +91,17 @@ function renderHeading(rows, playlist, query) {
   $('column-labels').hidden = $('collection-controls').hidden = $('download-all-btn').hidden = !rows.length;
 }
 
-function emptyState(query, playlist, reset) {
+function emptyState(query, playlist, reset, onUpload) {
   const el = node('div', 'empty-state');
   el.innerHTML = icon(query ? 'search' : 'note');
   const [title, description, label] = query
     ? ['No matches', 'Try another song, artist, album, genre or mood.', 'Clear search']
     : playlist
       ? ['This playlist is empty', 'Open a track’s menu in your library and choose “Add to playlist”.', 'Browse library']
-      : ['Add your first track', 'Import music from the computer where you set up Localify, then sync your library.', 'Sync library'];
+      : ['Add your first track', 'Upload a song right here and leave details blank if you want your agent to fill them in later.', 'Upload song'];
   el.append(node('h2', '', title), node('p', 'muted', description));
   if (!query && !playlist) {
+    el.append(action(label, onUpload || reset, 'btn primary', 'upload'));
     const command = 'pnpm run cli import "/path/to/song.flac"';
     const example = node('div', 'example');
     example.append(node('code', '', command));
@@ -115,16 +117,51 @@ function emptyState(query, playlist, reset) {
       copy.title = copy.ariaLabel = 'Copy import command';
       example.append(copy);
     }
-    el.append(example);
+    el.append(node('p', 'muted small', 'Or import and transcode from your computer:'), example);
+    return el;
   }
-  el.append(action(label, reset, 'btn', query ? 'close' : playlist ? 'library' : 'sync'));
+  el.append(action(label, reset, 'btn', query ? 'close' : 'library'));
   return el;
 }
 
+export function downloadProgress(status = {}) {
+  const totalBytes = Number.isFinite(status.totalBytes) && status.totalBytes > 0 ? status.totalBytes : null;
+  if (totalBytes !== null) {
+    const rawDone = status.state === 'COMPLETE' ? totalBytes : (Number(status.bytesDone) || 0);
+    const bytesDone = Math.max(0, Math.min(totalBytes, rawDone));
+    const remainingBytes = Math.max(0, totalBytes - bytesDone);
+    const pct = Math.min(100, Math.round((100 * bytesDone) / totalBytes));
+    return { pct, bytesDone, totalBytes, remainingBytes, hasBytes: true };
+  }
+  if (status.totalSlices > 0) {
+    const pct = Math.min(100, Math.round((100 * (status.cachedSlices || 0)) / status.totalSlices));
+    return { pct, bytesDone: 0, totalBytes: null, remainingBytes: null, hasBytes: false };
+  }
+  return {
+    pct: status.state === 'COMPLETE' ? 100 : 0,
+    bytesDone: 0,
+    totalBytes: null,
+    remainingBytes: null,
+    hasBytes: false,
+  };
+}
+
 export function downloadLabel(status) {
-  if (status.active) return 'Downloading';
+  const p = downloadProgress(status);
+  if (status.active) {
+    if (p.hasBytes) {
+      return `Downloading · ${p.pct}% (${fmtBytes(p.bytesDone)} / ${fmtBytes(p.totalBytes)} · ${fmtBytes(p.remainingBytes)} left)`;
+    }
+    if (status.totalSlices > 0) return `Downloading · ${p.pct}%`;
+    return 'Downloading';
+  }
   if (status.queued) return 'Queued';
-  return { COMPLETE: 'Downloaded', FAILED: 'Download failed', PARTIAL: 'Partly downloaded' }[status.state] || 'Not downloaded';
+  if (status.state === 'PARTIAL') {
+    if (p.hasBytes) return `Partly downloaded · ${p.pct}% (${fmtBytes(p.remainingBytes)} left)`;
+    if (status.totalSlices > 0) return `Partly downloaded · ${p.pct}%`;
+    return 'Partly downloaded';
+  }
+  return { COMPLETE: 'Downloaded', FAILED: 'Download failed' }[status.state] || 'Not downloaded';
 }
 
 const mediaRows = new Map();
@@ -133,18 +170,55 @@ let currentId;
 let playing = false;
 
 export function updateDownload(status) {
+  const p = downloadProgress(status);
+  const busy = Boolean(status.active || status.queued);
+  const done = status.state === 'COMPLETE';
+  const partial = status.state === 'PARTIAL';
+  const glyph = busy ? 'close' : done ? 'saved' : status.state === 'FAILED' ? 'sync' : 'download';
+  const showMeta = busy || partial;
+  const dlState = busy ? 'busy' : status.state;
+  const widthPct = (busy && status.active) || partial ? p.pct : 0;
+
+  let metaText = '';
+  if (status.active) {
+    metaText = p.hasBytes
+      ? `${p.pct}% · ${fmtBytes(p.bytesDone)} / ${fmtBytes(p.totalBytes)} · ${fmtBytes(p.remainingBytes)} left`
+      : status.totalSlices > 0 ? `Downloading · ${p.pct}%` : 'Downloading…';
+  } else if (status.queued) {
+    metaText = p.hasBytes ? `Queued · ${fmtBytes(p.totalBytes)}` : 'Queued';
+  } else if (partial) {
+    metaText = p.hasBytes
+      ? `${p.pct}% downloaded · ${fmtBytes(p.remainingBytes)} left`
+      : status.totalSlices > 0 ? `Partly downloaded · ${p.pct}%` : 'Partly downloaded';
+  }
+
   for (const row of mediaRows.get(status.mediaId) || []) {
     const btn = row.querySelector('.download');
-    const label = downloadLabel(status);
-    const busy = status.active || status.queued;
-    const done = status.state === 'COMPLETE';
-    const glyph = busy ? 'close' : done ? 'saved' : status.state === 'FAILED' ? 'sync' : 'download';
-    const pct = status.totalSlices ? Math.min(100, Math.round(100 * status.cachedSlices / status.totalSlices)) : 0;
-    const text = busy ? label + ' · ' + pct + '% · Cancel' : done ? 'Downloaded · Remove download'
-      : status.state === 'FAILED' ? 'Retry download' : status.state === 'PARTIAL' ? 'Finish download' : 'Download';
+    const text = status.active
+      ? (p.hasBytes
+          ? `Downloading · ${p.pct}% · ${fmtBytes(p.remainingBytes)} left · Cancel`
+          : `Downloading · ${p.pct}% · Cancel`)
+      : status.queued
+        ? 'Queued · Cancel'
+        : done
+          ? 'Downloaded · Remove download'
+          : status.state === 'FAILED'
+            ? 'Retry download'
+            : partial
+              ? (p.hasBytes ? `Finish download · ${fmtBytes(p.remainingBytes)} left` : 'Finish download')
+              : 'Download';
     setTool(btn, text + ' · ' + row.querySelector('strong').textContent, glyph);
-    btn.dataset.state = busy ? 'busy' : status.state;
-    row.querySelector('.track-progress').style.width = (busy || status.state === 'PARTIAL' ? pct : 0) + '%';
+    btn.dataset.state = dlState;
+    row.dataset.dlState = dlState;
+    row.classList.toggle('has-dl-meta', showMeta);
+    row.querySelector('.track-progress').style.width = widthPct + '%';
+    const rowBar = row.querySelector('.track-row-progress');
+    if (rowBar) rowBar.style.width = widthPct + '%';
+    const meta = row.querySelector('.track-download-meta');
+    if (meta) {
+      meta.hidden = !showMeta;
+      meta.textContent = metaText;
+    }
   }
 }
 
@@ -174,12 +248,13 @@ function trackRow() {
     <button class="track-main" type="button">
       <span class="sr-only"></span><span class="number" aria-hidden="true"></span>
       <span class="cover"><img loading="lazy" alt=""><span class="overlay"></span><span class="track-progress"></span></span>
-      <span class="track-info"><strong class="truncate"></strong><span class="artist truncate"></span></span>
+      <span class="track-info"><strong class="truncate"></strong><span class="artist truncate"></span><span class="track-download-meta truncate tabular" hidden></span></span>
     </button>
     <span class="album truncate"></span><span class="genre truncate"></span>
     <span class="duration"></span>
     <button type="button" class="tool download"></button>
-    <button type="button" class="tool more" aria-haspopup="dialog">${icon('more')}</button>`;
+    <button type="button" class="tool more" aria-haspopup="dialog">${icon('more')}</button>
+    <span class="track-row-progress" aria-hidden="true"></span>`;
   return row;
 }
 
@@ -198,7 +273,7 @@ function bindPaging() {
   nextPageObserver.observe($('more-tracks'));
 }
 
-export function renderLibrary({ rows, playlist, query, getStatus, reset }) {
+export function renderLibrary({ rows, playlist, query, getStatus, reset, onUpload }) {
   renderHeading(rows, playlist, query);
   const list = $('track-list');
   const more = $('more-tracks');
@@ -217,7 +292,7 @@ export function renderLibrary({ rows, playlist, query, getStatus, reset }) {
   trackRows.clear();
   mediaRows.clear();
   if (!rows.length) {
-    list.replaceChildren(emptyState(query, playlist, reset));
+    list.replaceChildren(emptyState(query, playlist, reset, onUpload));
     return;
   }
   renderPage(list, rows, 0, Math.min(limit, rows.length), getStatus);

@@ -103,11 +103,12 @@ export function createDownloadManager({
             upstreamUrl: task.upstreamUrl,
             signal: controller.signal,
             onProgress: (p) => {
+              const prev = records.get(k);
               upsert(task.libraryId, task.mediaId, {
-                cachedSlices: p.cachedSlices ?? 0,
-                totalSlices: p.totalSlices ?? null,
-                bytesDone: p.bytesDone ?? 0,
-                totalBytes: p.totalBytes ?? null,
+                cachedSlices: p.cachedSlices ?? prev?.cachedSlices ?? 0,
+                totalSlices: p.totalSlices ?? prev?.totalSlices ?? null,
+                bytesDone: p.bytesDone ?? prev?.bytesDone ?? 0,
+                totalBytes: p.totalBytes ?? prev?.totalBytes ?? null,
                 state: p.state || DOWNLOAD_STATES.PARTIAL,
                 active: true,
                 queued: false,
@@ -119,13 +120,15 @@ export function createDownloadManager({
         .then(async (res) => {
           if (controller.signal.aborted || res?.aborted) {
             const status = getStatusFn ? await getStatusFn(task.libraryId, task.mediaId).catch(() => null) : null;
+            const prev = records.get(k);
             upsert(task.libraryId, task.mediaId, {
               active: false,
               queued: false,
               state: status?.state || (res?.cachedSlices?.length > 0 ? DOWNLOAD_STATES.PARTIAL : DOWNLOAD_STATES.ABSENT),
-              cachedSlices: status?.cachedSlices?.length ?? res?.cachedSlices?.length ?? 0,
-              totalSlices: status?.totalSlices ?? res?.totalSlices ?? null,
-              totalBytes: status?.totalBytes ?? res?.totalBytes ?? null,
+              cachedSlices: status?.cachedSlices?.length ?? res?.cachedSlices?.length ?? prev?.cachedSlices ?? 0,
+              totalSlices: status?.totalSlices ?? res?.totalSlices ?? prev?.totalSlices ?? null,
+              totalBytes: status?.totalBytes ?? res?.totalBytes ?? prev?.totalBytes ?? null,
+              bytesDone: status?.bytesDone ?? res?.bytesDone ?? prev?.bytesDone ?? 0,
               error: null,
             });
             return;
@@ -142,16 +145,22 @@ export function createDownloadManager({
                 : sliceCount > 0
                   ? DOWNLOAD_STATES.PARTIAL
                   : DOWNLOAD_STATES.ABSENT);
-            upsert(task.libraryId, task.mediaId, {
+            const prev = records.get(k);
+            const patch = {
               active: false,
               queued: false,
               state,
               cachedSlices: sliceCount,
               totalSlices,
-              bytesDone: state === DOWNLOAD_STATES.COMPLETE && totalBytes !== null ? totalBytes : undefined,
-              totalBytes,
+              totalBytes: totalBytes ?? prev?.totalBytes ?? null,
               error: null,
-            });
+            };
+            if (state === DOWNLOAD_STATES.COMPLETE && totalBytes !== null) {
+              patch.bytesDone = totalBytes;
+            } else if (res.bytesDone !== undefined) {
+              patch.bytesDone = res.bytesDone;
+            }
+            upsert(task.libraryId, task.mediaId, patch);
           } else {
             upsert(task.libraryId, task.mediaId, {
               active: false,
@@ -194,7 +203,11 @@ export function createDownloadManager({
         mediaId: item.mediaId,
         upstreamUrl: item.upstreamUrl,
       });
-      upsert(item.libraryId, item.mediaId, { queued: true, error: null });
+      const patch = { queued: true, error: null };
+      if (Number.isFinite(item.totalBytes) && item.totalBytes > 0 && !existing?.totalBytes) {
+        patch.totalBytes = item.totalBytes;
+      }
+      upsert(item.libraryId, item.mediaId, patch);
       added += 1;
     }
     pump();
@@ -243,15 +256,36 @@ export function createDownloadManager({
     return cancelled;
   }
 
-  function setStatus(libraryId, mediaId, status) {
+  function updateProgress(libraryId, mediaId, progress) {
+    const k = keyFor(libraryId, mediaId);
+    const prev = records.get(k);
+    if (!prev) return setStatus(libraryId, mediaId, progress);
     return upsert(libraryId, mediaId, {
-      state: status.state || DOWNLOAD_STATES.ABSENT,
+      cachedSlices: Array.isArray(progress.cachedSlices)
+        ? progress.cachedSlices.length
+        : progress.cachedSlices ?? prev.cachedSlices,
+      totalSlices: progress.totalSlices ?? prev.totalSlices,
+      bytesDone: progress.bytesDone ?? prev.bytesDone,
+      totalBytes: progress.totalBytes ?? prev.totalBytes,
+      state: progress.state === DOWNLOAD_STATES.COMPLETE && (prev.active || prev.queued)
+        ? DOWNLOAD_STATES.PARTIAL
+        : (progress.state || prev.state),
+    });
+  }
+
+  function setStatus(libraryId, mediaId, status) {
+    const k = keyFor(libraryId, mediaId);
+    const prev = records.get(k);
+    const totalBytes = status.totalBytes ?? status.meta?.totalBytes ?? prev?.totalBytes ?? null;
+    const state = status.state || DOWNLOAD_STATES.ABSENT;
+    return upsert(libraryId, mediaId, {
+      state,
       cachedSlices: Array.isArray(status.cachedSlices) ? status.cachedSlices.length : status.cachedSlices ?? 0,
       totalSlices: status.totalSlices ?? null,
-      totalBytes: status.totalBytes ?? status.meta?.totalBytes ?? null,
+      totalBytes,
       bytesDone:
         status.bytesDone ??
-        (status.state === DOWNLOAD_STATES.COMPLETE ? (status.totalBytes ?? status.meta?.totalBytes ?? 0) : 0),
+        (state === DOWNLOAD_STATES.COMPLETE ? (totalBytes ?? 0) : 0),
       error: status.error ?? null,
       active: false,
       queued: false,
@@ -313,6 +347,7 @@ export function createDownloadManager({
     downloadPlaylist,
     cancel,
     cancelAll,
+    updateProgress,
     setStatus,
     clearStatus,
     getStatus,

@@ -410,3 +410,189 @@ test('upload validation rejects >25 MiB (413), bad checksum (422), bad size (422
   assert.equal((await gcRes.json()).deletedObjects, 1);
   assert.equal(env.AUDIO_BUCKET.objects.size, 0);
 });
+
+test('direct web_upload supports extra audio MIMEs and PUT /tracks/:id/artwork sets & deduplicates cover art', async () => {
+  const { env, cookie, csrfToken } = await setupEnv();
+  const authHeaders = { origin: ORIGIN, cookie, 'x-csrf-token': csrfToken };
+
+  const mp3Bytes = new Uint8Array([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00]);
+  const mp3Hash = await sha256Hex(mp3Bytes);
+
+  // Reserve an MP3 upload with minimal metadata (no artist/album/genre/artwork)
+  const resv = await worker.fetch(
+    new Request(`${ORIGIN}/api/v1/uploads`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sha256: mp3Hash,
+        bytes: mp3Bytes.byteLength,
+        mime: 'audio/mpeg',
+        codec: 'mp3',
+        title: 'Voice Memo Song',
+        durationMs: 0,
+        sourceProvider: 'web_upload',
+      }),
+    }),
+    env,
+  );
+  assert.equal(resv.status, 201);
+  const { upload } = await resv.json();
+
+  const putAudio = await worker.fetch(
+    new Request(`${ORIGIN}/api/v1/uploads/${upload.id}/audio`, {
+      method: 'PUT',
+      headers: { ...authHeaders, 'content-type': 'audio/mpeg' },
+      body: mp3Bytes,
+    }),
+    env,
+  );
+  assert.equal(putAudio.status, 200);
+
+  // Object key preserves .mp3 extension
+  const storedKeys = [...env.AUDIO_BUCKET.objects.keys()];
+  assert.equal(storedKeys.length, 1);
+  assert.ok(storedKeys[0].endsWith('.mp3'), `expected .mp3 key, got ${storedKeys[0]}`);
+
+  const commit = await worker.fetch(
+    new Request(`${ORIGIN}/api/v1/uploads/${upload.id}/commit`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        title: 'Voice Memo Song',
+        durationMs: 0,
+        sourceProvider: 'web_upload',
+      }),
+    }),
+    env,
+  );
+  assert.equal(commit.status, 201);
+  const { track } = await commit.json();
+  assert.equal(track.sourceProvider, 'web_upload');
+  assert.equal(track.artist, null);
+  assert.equal(track.artworkId, null);
+
+  // Later: agent attaches cover art to the existing track via PUT /api/v1/tracks/:id/artwork
+  const webpBytes = new Uint8Array([
+    0x52, 0x49, 0x46, 0x46, 0x10, 0x00, 0x00, 0x00,
+    0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x20,
+  ]);
+  // Validation & auth error paths on PUT /tracks/:id/artwork
+  const badCt = await worker.fetch(
+    new Request(`${ORIGIN}/api/v1/tracks/${track.id}/artwork`, {
+      method: 'PUT',
+      headers: { ...authHeaders, 'content-type': 'image/png' },
+      body: webpBytes,
+    }),
+    env,
+  );
+  assert.equal(badCt.status, 415);
+
+  const sneakyCt = await worker.fetch(
+    new Request(`${ORIGIN}/api/v1/tracks/${track.id}/artwork`, {
+      method: 'PUT',
+      headers: { ...authHeaders, 'content-type': 'text/plain; x=image/webp' },
+      body: webpBytes,
+    }),
+    env,
+  );
+  assert.equal(sneakyCt.status, 415);
+
+  const emptyArt = await worker.fetch(
+    new Request(`${ORIGIN}/api/v1/tracks/${track.id}/artwork`, {
+      method: 'PUT',
+      headers: { ...authHeaders, 'content-type': 'image/webp' },
+      body: new Uint8Array(0),
+    }),
+    env,
+  );
+  assert.equal(emptyArt.status, 422);
+  assert.equal((await emptyArt.json()).error.code, 'UNPROCESSABLE');
+
+  const badHeader = await worker.fetch(
+    new Request(`${ORIGIN}/api/v1/tracks/${track.id}/artwork`, {
+      method: 'PUT',
+      headers: { ...authHeaders, 'content-type': 'image/webp' },
+      body: new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]),
+    }),
+    env,
+  );
+  assert.equal(badHeader.status, 422);
+
+  const bigArt = await worker.fetch(
+    new Request(`${ORIGIN}/api/v1/tracks/${track.id}/artwork`, {
+      method: 'PUT',
+      headers: { ...authHeaders, 'content-type': 'image/webp', 'content-length': String(2 * 1024 * 1024 + 1) },
+      body: webpBytes,
+    }),
+    env,
+  );
+  assert.equal(bigArt.status, 413);
+
+  const noCsrf = await worker.fetch(
+    new Request(`${ORIGIN}/api/v1/tracks/${track.id}/artwork`, {
+      method: 'PUT',
+      headers: { origin: ORIGIN, cookie, 'content-type': 'image/webp' },
+      body: webpBytes,
+    }),
+    env,
+  );
+  assert.equal(noCsrf.status, 403);
+
+  const badId = await worker.fetch(
+    new Request(`${ORIGIN}/api/v1/tracks/not-a-uuid/artwork`, {
+      method: 'PUT',
+      headers: { ...authHeaders, 'content-type': 'image/webp' },
+      body: webpBytes,
+    }),
+    env,
+  );
+  assert.equal(badId.status, 400);
+
+  const missingTrack = await worker.fetch(
+    new Request(`${ORIGIN}/api/v1/tracks/${crypto.randomUUID()}/artwork`, {
+      method: 'PUT',
+      headers: { ...authHeaders, 'content-type': 'image/webp' },
+      body: webpBytes,
+    }),
+    env,
+  );
+  assert.equal(missingTrack.status, 404);
+
+  const setArt1 = await worker.fetch(
+    new Request(`${ORIGIN}/api/v1/tracks/${track.id}/artwork`, {
+      method: 'PUT',
+      headers: { ...authHeaders, 'content-type': 'image/webp' },
+      body: webpBytes,
+    }),
+    env,
+  );
+  assert.equal(setArt1.status, 200);
+  const art1Json = await setArt1.json();
+  assert.equal(art1Json.dedupReusedArtwork, false);
+  assert.equal(art1Json.track.artwork_id, art1Json.artworkId);
+  assert.equal(art1Json.track.revision, 2);
+
+  // Re-uploading identical artwork deduplicates cleanly
+  const setArt2 = await worker.fetch(
+    new Request(`${ORIGIN}/api/v1/tracks/${track.id}/artwork`, {
+      method: 'PUT',
+      headers: { ...authHeaders, 'content-type': 'image/webp' },
+      body: webpBytes,
+    }),
+    env,
+  );
+  assert.equal(setArt2.status, 200);
+  const art2Json = await setArt2.json();
+  assert.equal(art2Json.dedupReusedArtwork, true);
+  assert.equal(art2Json.artworkId, art1Json.artworkId);
+  assert.equal(art2Json.track.revision, 3);
+
+  // Sync changes feed includes both artwork upsert and track upsert
+  const syncRes = await worker.fetch(
+    new Request(`${ORIGIN}/api/v1/sync?after=0&include=entities`, { headers: { cookie } }),
+    env,
+  );
+  const syncJson = await syncRes.json();
+  assert.ok(syncJson.changes.some((c) => c.entity_type === 'artwork' && c.entity_id === art1Json.artworkId));
+  assert.equal(syncJson.entities.tracks[track.id].artwork_id, art1Json.artworkId);
+});

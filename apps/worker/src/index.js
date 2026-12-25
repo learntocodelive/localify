@@ -38,6 +38,7 @@ import {
   handleGetTrack,
   handleListPlaylists,
   handlePatchTrack,
+  handleUpdateTrackArtwork,
   handleUploadArtwork,
   handleUploadAudio,
   runGarbageCollection,
@@ -684,6 +685,13 @@ export async function handleRequest(request, env) {
         const { actor, error } = await requireSessionAndCsrf(request, env, SCOPES.TRACKS_UPLOAD);
         if (error) return error;
         return await handleAbortUpload(env, actor, upDelMatch[1]);
+      }
+
+      const trackArtMatch = sub.match(/^\/tracks\/([^/]+)\/artwork$/);
+      if (trackArtMatch && method === 'PUT') {
+        const { error } = await requireSessionAndCsrf(request, env, SCOPES.TRACKS_WRITE);
+        if (error) return error;
+        return await handleUpdateTrackArtwork(request, env, trackArtMatch[1]);
       }
 
       const trackMatch = sub.match(/^\/tracks\/([^/]+)$/);

@@ -28,7 +28,8 @@ import {
   renderOffline, renderPersistence, fmtBytes, renderStats, renderDevices, renderPairing, setSwBadge, renderHealth, renderSession,
   renderStorageMeter, renderDownloadSummary, renderDownloads, selectedScopes,
 } from './ui/kit/settings.js';
-import { confirmAction, renderConflicts, showActions, showTrackEditor, showPlaylistEditor } from './ui/kit/dialogs.js';
+import { confirmAction, renderConflicts, showActions, showTrackEditor, showPlaylistEditor, showUploadModal } from './ui/kit/dialogs.js';
+import { inferAudioUploadInfo, probeAudioDurationMs, titleFromFilename, uploadTrackFromBrowser } from './ui/kit/upload.js';
 import { renderLibrary, renderPlaylists as drawPlaylists, showPlaylistChoices, updateDownload } from './ui/kit/library.js';
 import { bindSleepPresets, isPlaying, paintRange, renderPlayer as drawPlayer, renderSleepStatus, renderVolume, updateCacheBadge } from './ui/kit/player.js';
 
@@ -56,6 +57,10 @@ let sleepTickTimer = null;
 let editingPlaylistId = null;
 let editingTrackId = null;
 let addToPlaylistTrackId = null;
+let uploadFile = null;
+let uploadProbedDurationMs = null;
+let uploadAbortController = null;
+let uploadBusy = false;
 let replicaVisibleRows = []; // [{ track, item? }]
 let currentConflicts = [];
 let pendingPairCode = new URLSearchParams(window.location.search).get('pair')?.trim() || null;
@@ -110,8 +115,13 @@ const audio = $('audio-el');
 // ── Utility & Security Helpers ────────────────────────────────────────────────
 function trackExt(track) {
   const mime = String(track?.media_mime || '').toLowerCase();
-  if (mime.includes('mpeg')) return 'mp3';
+  if (mime.includes('mpeg') || mime.includes('mp3')) return 'mp3';
   if (mime.includes('aac')) return 'aac';
+  if (mime.includes('wav')) return 'wav';
+  if (mime.includes('flac')) return 'flac';
+  if (mime.includes('ogg')) return 'ogg';
+  if (mime.includes('opus')) return 'opus';
+  if (mime.includes('webm')) return 'webm';
   return 'm4a';
 }
 
@@ -239,8 +249,8 @@ async function registerServiceWorker() {
       if (msg.type === 'LOCALIFY_DOWNLOAD_PROGRESS' && msg.progress) {
         const p = msg.progress;
         // Keep the manager's active/queued state until the prefetch completes.
-        if (getStatus(p.mediaId).active) {
-          updateDownload({ ...getStatus(p.mediaId), cachedSlices: p.cachedSlices, totalSlices: p.totalSlices });
+        if (getStatus(p.mediaId).active || getStatus(p.mediaId).queued) {
+          downloadManager.updateProgress(libraryId, p.mediaId, p);
           return;
         }
         downloadManager.setStatus(libraryId, p.mediaId, {
@@ -266,7 +276,14 @@ async function registerServiceWorker() {
 
 // ── Download Manager ──────────────────────────────────────────────────────────
 const changedMedia = new Set();
+const downloadBatch = new Set();
 const getStatus = id => downloadManager.getStatus(libraryId, id);
+const trackDownloadItem = track => {
+  const bytes = Number(track.media_bytes);
+  return Number.isFinite(bytes) && bytes > 0
+    ? { libraryId, mediaId: track.media_id, totalBytes: bytes }
+    : { libraryId, mediaId: track.media_id };
+};
 const downloadManager = createDownloadManager({
   concurrency: 2,
   downloadFn: async ({ libraryId: libId, mediaId, upstreamUrl, signal, onProgress }) => {
@@ -274,12 +291,21 @@ const downloadManager = createDownloadManager({
     if (!swActive && !navigator.serviceWorker?.controller) {
       return { ok: false, error: 'Service Worker not active yet — reload the page once.' };
     }
-    const res = await sendSwMessage({
-      type: 'PREFETCH_TRACK',
-      libraryId: libId,
-      mediaId,
-      upstreamUrl,
-    });
+    const onAbort = () => {
+      sendSwMessage({ type: 'CANCEL_PREFETCH', libraryId: libId, mediaId }).catch(() => {});
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    let res;
+    try {
+      res = await sendSwMessage({
+        type: 'PREFETCH_TRACK',
+        libraryId: libId,
+        mediaId,
+        upstreamUrl,
+      });
+    } finally {
+      signal?.removeEventListener('abort', onAbort);
+    }
     if (signal?.aborted) return { ok: false, aborted: true };
     if (!res.ok) return { ok: false, error: res.error || 'Prefetch failed' };
     const r = res.result || {};
@@ -299,7 +325,8 @@ const downloadManager = createDownloadManager({
     const res = await sendSwMessage({ type: 'GET_TRACK_STATUS', libraryId: libId, mediaId });
     return res.ok ? res.status : null;
   },
-  onProgress: ({ mediaId }) => {
+  onProgress: ({ mediaId, active, queued }) => {
+    if (active || queued) downloadBatch.add(mediaId);
     changedMedia.add(mediaId);
     downloadFrame ??= requestAnimationFrame(() => {
       downloadFrame = null;
@@ -615,6 +642,7 @@ function renderTracks() {
     playlist: playlists.find(pl => pl.id === activePlaylistId),
     query: searchQuery.trim(),
     getStatus,
+    onUpload: openUploadModal,
     reset: () => {
       if (searchQuery.trim()) {
         searchQuery = $('search-input').value = '';
@@ -637,7 +665,7 @@ async function downloadTrack(track) {
   const id = track.media_id;
   const st = getStatus(id);
   if (st.active || st.queued) return downloadManager.cancel(libraryId, id);
-  if (st.state !== DOWNLOAD_STATES.COMPLETE) return downloadManager.downloadTrack({ libraryId, mediaId: id });
+  if (st.state !== DOWNLOAD_STATES.COMPLETE) return downloadManager.downloadTrack(trackDownloadItem(track));
   if (!await confirmAction('Remove download', `“${track.title}” will stay in your library.`)) return;
   const res = await sendSwMessage({ type: 'CLEAR_MEDIA_CACHE', mediaId: id });
   if (!res.ok) return showToast('Could not remove the download.');
@@ -729,6 +757,68 @@ function closeTrackModal() {
   editingTrackId = null;
 }
 
+function openUploadModal() {
+  uploadFile = null;
+  uploadProbedDurationMs = null;
+  uploadBusy = false;
+  showUploadModal(playlists, activePlaylistId);
+  if (navigator.onLine === false) {
+    status('upload-form-msg', 'Uploading requires an internet connection.', 'err');
+    $('upload-submit').disabled = true;
+  }
+}
+
+function closeUploadModal() {
+  if (uploadAbortController) {
+    uploadAbortController.abort();
+    uploadAbortController = null;
+  }
+  uploadBusy = false;
+  uploadFile = null;
+  uploadProbedDurationMs = null;
+  $('upload-modal').close();
+}
+
+async function selectUploadFile(file) {
+  uploadFile = null;
+  uploadProbedDurationMs = null;
+  status('upload-form-msg');
+  status('upload-progress');
+
+  const zone = $('upload-dropzone');
+  if (!file) {
+    $('upload-file-label').textContent = 'Choose an audio file';
+    $('upload-file-meta').textContent = 'MP3, M4A, AAC, WAV, FLAC, OGG, Opus, or WebM · up to 25 MiB';
+    zone.classList.remove('has-file');
+    $('upload-submit').disabled = navigator.onLine === false;
+    return;
+  }
+
+  const info = inferAudioUploadInfo(file);
+  $('upload-file-label').textContent = file.name;
+  zone.classList.add('has-file');
+  if (!info.ok) {
+    $('upload-file-meta').textContent = fmtBytes(file.size);
+    status('upload-form-msg', info.error, 'err');
+    $('upload-submit').disabled = true;
+    return;
+  }
+
+  uploadFile = file;
+  $('upload-submit').disabled = navigator.onLine === false;
+  if (!$('up-title').value.trim()) {
+    $('up-title').value = titleFromFilename(file.name);
+  }
+  $('upload-file-meta').textContent = `${info.ext.toUpperCase()} · ${fmtBytes(file.size)}`;
+  const probed = await probeAudioDurationMs(file);
+  if (uploadFile === file) {
+    uploadProbedDurationMs = probed;
+    $('upload-file-meta').textContent = probed > 0
+      ? `${info.ext.toUpperCase()} · ${fmtBytes(file.size)} · ${fmtTime(probed / 1000)}`
+      : `${info.ext.toUpperCase()} · ${fmtBytes(file.size)}`;
+  }
+}
+
 function renderConflictsModal() {
   renderConflicts(currentConflicts, async (id, choice) => {
     await syncEngine.resolveConflict(id, choice);
@@ -747,9 +837,64 @@ function closeConflictsModal() {
   $('conflicts-modal').close();
 }
 
-function renderQueueBanner() {
+function getQueueProgress() {
   const info = downloadManager.getQueueInfo();
-  renderDownloads(info);
+  if (info.active === 0 && info.pending === 0) {
+    downloadBatch.clear();
+    return { ...info, totalTracks: 0, completedTracks: 0, bytesDone: 0, totalBytes: 0, remainingBytes: 0, hasBytes: false, pct: 0 };
+  }
+  const trackBytesByMedia = new Map();
+  for (const t of tracks) {
+    const b = Number(t.media_bytes);
+    if (t.media_id && Number.isFinite(b) && b > 0) trackBytesByMedia.set(t.media_id, b);
+  }
+  const statuses = downloadManager.getAllStatuses();
+  const included = [];
+  let completedTracks = 0;
+  let bytesDone = 0;
+  let totalBytes = 0;
+  let hasAllBytes = true;
+  for (const mediaId of downloadBatch) {
+    const st = statuses[`${libraryId}:${mediaId}`] || getStatus(mediaId);
+    if (!st.active && !st.queued && st.state !== DOWNLOAD_STATES.COMPLETE) continue;
+    included.push(st);
+    const trackTotal = Number.isFinite(st.totalBytes) && st.totalBytes > 0
+      ? st.totalBytes
+      : (trackBytesByMedia.get(mediaId) || 0);
+    if (st.state === DOWNLOAD_STATES.COMPLETE) {
+      completedTracks += 1;
+      if (trackTotal > 0) {
+        totalBytes += trackTotal;
+        bytesDone += trackTotal;
+      } else {
+        hasAllBytes = false;
+      }
+    } else if (trackTotal > 0) {
+      totalBytes += trackTotal;
+      bytesDone += Math.max(0, Math.min(trackTotal, Number(st.bytesDone) || 0));
+    } else {
+      hasAllBytes = false;
+    }
+  }
+  const totalTracks = included.length;
+  const hasBytes = hasAllBytes && totalBytes > 0;
+  const remainingBytes = hasBytes ? Math.max(0, totalBytes - bytesDone) : 0;
+  let pct = 0;
+  if (hasBytes) {
+    pct = Math.min(100, Math.round((100 * bytesDone) / totalBytes));
+  } else if (totalTracks > 0) {
+    let sumFrac = 0;
+    for (const st of included) {
+      if (st.state === DOWNLOAD_STATES.COMPLETE) sumFrac += 1;
+      else if (st.totalSlices > 0) sumFrac += Math.min(1, (st.cachedSlices || 0) / st.totalSlices);
+    }
+    pct = Math.min(100, Math.round((100 * sumFrac) / totalTracks));
+  }
+  return { ...info, totalTracks, completedTracks, bytesDone, totalBytes, remainingBytes, hasBytes, pct };
+}
+
+function renderQueueBanner() {
+  renderDownloads(getQueueProgress());
 }
 
 function renderSheetCacheBadge() {
@@ -862,6 +1007,7 @@ async function performClientLogoutCleanup(clearCaches) {
   csrfToken = null;
   sessionInfo = null;
   if (clearCaches) {
+    downloadBatch.clear();
     downloadManager.clearStatus(libraryId);
     await sendSwMessage({ type: 'CLEAR_MEDIA_CACHE' }).catch(() => {});
     await sendSwMessage({ type: 'CLEAR_ARTWORK_CACHE' }).catch(() => {});
@@ -953,7 +1099,7 @@ function openSheet() {
 }
 
 function enqueueDownloadAll() {
-  const items = tracks.map((t) => ({ libraryId, mediaId: t.media_id }));
+  const items = tracks.map(trackDownloadItem);
   const res = downloadManager.downloadAll(items);
   if (res.added === 0) showToast('All tracks are already downloaded or queued.');
   else showToast(`Queued ${res.added} track${res.added === 1 ? '' : 's'} for offline caching.`);
@@ -1002,6 +1148,7 @@ $('sync-pill').addEventListener('click', () => {
 });
 $('open-conflicts-btn').addEventListener('click', () => openConflictsModal());
 $('new-playlist-btn').addEventListener('click', () => openPlaylistModal(null));
+$('upload-song-btn').addEventListener('click', openUploadModal);
 $('edit-playlist-btn').addEventListener('click', () => {
   const pl = playlists.find((p) => p.id === activePlaylistId);
   if (pl) openPlaylistModal(pl);
@@ -1017,7 +1164,7 @@ $('delete-playlist-btn').addEventListener('click', async () => {
   if (navigator.onLine !== false) triggerSync().catch(() => {});
 });
 $('download-all-btn').onclick = () => {
-  const items = replicaVisibleRows.map(({ track }) => ({ libraryId, mediaId: track.media_id }));
+  const items = replicaVisibleRows.map(({ track }) => trackDownloadItem(track));
   const { added } = downloadManager.downloadPlaylist(items);
   showToast(added ? `Queued ${added} download${added === 1 ? '' : 's'}.` : 'Already downloaded or queued.');
 };
@@ -1121,6 +1268,133 @@ $('track-delete-btn').addEventListener('click', async () => {
 
 // Conflicts modal wiring
 $('conflicts-modal-close').addEventListener('click', closeConflictsModal);
+
+// Upload modal wiring
+$('upload-modal-close').addEventListener('click', closeUploadModal);
+$('upload-modal-cancel').addEventListener('click', closeUploadModal);
+$('upload-modal').addEventListener('close', () => {
+  if (uploadAbortController) {
+    uploadAbortController.abort();
+    uploadAbortController = null;
+  }
+  uploadBusy = false;
+});
+$('up-file').addEventListener('change', (e) => {
+  selectUploadFile(e.target.files?.[0] || null).catch(() => {});
+});
+const uploadDropzone = $('upload-dropzone');
+for (const evtName of ['dragenter', 'dragover']) {
+  uploadDropzone.addEventListener(evtName, (e) => {
+    e.preventDefault();
+    uploadDropzone.classList.add('is-dragover');
+  });
+}
+for (const evtName of ['dragleave', 'drop']) {
+  uploadDropzone.addEventListener(evtName, (e) => {
+    e.preventDefault();
+    uploadDropzone.classList.remove('is-dragover');
+  });
+}
+uploadDropzone.addEventListener('drop', (e) => {
+  const file = e.dataTransfer?.files?.[0] || null;
+  if (file) selectUploadFile(file).catch(() => {});
+});
+$('upload-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  if (uploadBusy) return;
+  status('upload-form-msg');
+  if (navigator.onLine === false) {
+    status('upload-form-msg', 'Uploading requires an internet connection.', 'err');
+    return;
+  }
+  const file = uploadFile || $('up-file').files?.[0] || null;
+  const info = inferAudioUploadInfo(file);
+  if (!info.ok) {
+    status('upload-form-msg', info.error, 'err');
+    return;
+  }
+
+  const controller = new AbortController();
+  uploadAbortController = controller;
+  uploadBusy = true;
+  $('upload-submit').disabled = true;
+
+  // Re-hydrate CSRF if we booted offline and came back online before uploading
+  if (!csrfToken) {
+    status('upload-progress', 'Connecting…');
+    const sess = await api('/auth/session');
+    if (uploadAbortController !== controller) return;
+    if (sess.ok) {
+      csrfToken = sess.data.csrfToken;
+      libraryId = sess.data.libraryId || libraryId;
+      sessionInfo = sess.data.session;
+    } else if (sess.status === 401) {
+      closeUploadModal();
+      showView(false);
+      return;
+    } else {
+      uploadAbortController = null;
+      uploadBusy = false;
+      $('upload-submit').disabled = navigator.onLine === false;
+      status('upload-progress');
+      status('upload-form-msg', sess.data?.error?.message || 'Could not reach server. Try again when online.', 'err');
+      return;
+    }
+  }
+
+  const coverFile = $('up-cover').files?.[0] || null;
+  const res = await uploadTrackFromBrowser({
+    file,
+    title: $('up-title').value,
+    artist: $('up-artist').value,
+    album: $('up-album').value,
+    genre: $('up-genre').value,
+    year: $('up-year').value,
+    playlistId: $('up-playlist').value || null,
+    coverFile,
+    durationMs: uploadProbedDurationMs,
+    csrfToken,
+    signal: controller.signal,
+    onStage: (msg) => {
+      if (uploadAbortController === controller) status('upload-progress', msg);
+    },
+  });
+
+  const isCurrent = uploadAbortController === controller;
+  if (isCurrent) {
+    uploadAbortController = null;
+    uploadBusy = false;
+    $('upload-submit').disabled = navigator.onLine === false;
+  }
+
+  if (!res.ok) {
+    if (res.mayHaveCommitted) {
+      triggerSync().catch(() => {});
+    }
+    if (!isCurrent) return;
+    status('upload-progress');
+    if (res.status === 401) {
+      closeUploadModal();
+      showView(false);
+      return;
+    }
+    if (!res.aborted) {
+      status('upload-form-msg', res.error || 'Upload failed.', 'err');
+    }
+    return;
+  }
+
+  const uploadedTitle = res.track?.title || titleFromFilename(file.name);
+  if (isCurrent) closeUploadModal();
+  await triggerSync();
+
+  const notes = [];
+  if (res.dedupReusedMedia) notes.push('reused existing audio');
+  if (res.artworkWarning) notes.push(res.artworkWarning);
+  else if (res.skippedArtwork) notes.push('cover image skipped');
+  if (res.warnings?.length) notes.push('possible duplicate found');
+  showToast(notes.length ? `Uploaded “${uploadedTitle}” (${notes.join(', ')}).` : `Uploaded “${uploadedTitle}”.`);
+});
 
 // Auto-sync on browser reconnect
 window.addEventListener('online', () => {

@@ -7,14 +7,18 @@
 import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {
   DEFAULT_AGENT_SCOPES,
+  MAX_ARTWORK_BYTES,
   computeFractionalSortKey,
   isValidUuid,
+  isValidWebpHeader,
 } from '../../../packages/contracts/index.js';
 import {
   collectLocalAudioFiles,
+  extractCoverWebp,
   importSingleTrack,
   resolveSourceInput,
 } from '../../../packages/ingestion/index.js';
@@ -42,7 +46,7 @@ import {
 
 // ── Arg Parsing ───────────────────────────────────────────────────────────────
 
-const BOOLEAN_FLAGS = new Set(['json', 'dry-run', 'help', 'clear', 'no-normalize']);
+const BOOLEAN_FLAGS = new Set(['json', 'dry-run', 'help', 'clear', 'no-normalize', 'untagged']);
 
 function parseArgs(argv) {
   const positionals = [];
@@ -116,11 +120,58 @@ function parseTrackOverrides(flags) {
   for (const field of ['title', 'artist', 'album', 'genre']) {
     if (typeof flags[field] === 'string') overrides[field] = flags[field];
   }
+  if (typeof flags['album-artist'] === 'string') overrides.albumArtist = flags['album-artist'];
   if (flags.year !== undefined) overrides.year = parseOptNumber(flags.year, 'year', { int: true, min: 1850, max: 2200 });
   if (flags.bpm !== undefined) overrides.bpm = parseOptNumber(flags.bpm, 'bpm', { min: 1, max: 400 });
   if (flags.energy !== undefined) overrides.energy = parseOptNumber(flags.energy, 'energy', { min: 0, max: 1 });
   if (typeof flags.moods === 'string') overrides.moods = parseMoodsCsv(flags.moods);
   return overrides;
+}
+
+function loadArtworkWebpBuffer(artworkPath) {
+  const resolvedPath = path.resolve(artworkPath);
+  if (!fs.existsSync(resolvedPath)) {
+    throw new CliError('FILE_NOT_FOUND', `Artwork file not found: ${artworkPath}`, EXIT_CODES.ERROR);
+  }
+  const stat = fs.statSync(resolvedPath);
+  if (!stat.isFile()) {
+    throw new CliError('FILE_NOT_FOUND', `Artwork path is not a file: ${artworkPath}`, EXIT_CODES.ERROR);
+  }
+
+  // First try ffmpeg 512x512 square-crop conversion (guarantees canonical dimensions).
+  // Fall back to raw WebP only if it is already valid and <= MAX_ARTWORK_BYTES (e.g. when ffmpeg lacks libwebp).
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'localify-art-'));
+  try {
+    const artOut = path.join(tmpDir, 'cover.webp');
+    let converted = null;
+    try {
+      converted = extractCoverWebp(resolvedPath, artOut);
+    } catch {
+      converted = null;
+    }
+    if (converted) {
+      const buf = fs.readFileSync(converted.outputPath);
+      if (buf.byteLength > MAX_ARTWORK_BYTES) {
+        throw new CliError('PAYLOAD_TOO_LARGE', `Artwork exceeds 2 MiB limit (${buf.byteLength} bytes).`, EXIT_CODES.ERROR);
+      }
+      return buf;
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  if (stat.size > 0 && stat.size <= MAX_ARTWORK_BYTES) {
+    const existingBuf = fs.readFileSync(resolvedPath);
+    if (isValidWebpHeader(existingBuf)) {
+      return existingBuf;
+    }
+  }
+
+  throw new CliError(
+    'ARTWORK_CONVERT_FAILED',
+    `Could not convert artwork to 512x512 WebP: ${artworkPath} (ensure ffmpeg with libwebp is installed, or pass a WebP <= 2 MiB).`,
+    EXIT_CODES.ERROR,
+  );
 }
 
 function parseMoodList(track) {
@@ -507,31 +558,101 @@ async function cmdSearch(positionals, flags) {
 async function cmdTrack(positionals, flags) {
   const sub = positionals[0];
   const trackId = positionals[1];
+  if (sub === 'list') {
+    const creds = requireCreds();
+    const limit = parseOptNumber(flags.limit, 'limit', { int: true, min: 1, max: 500 }) ?? 100;
+    const sourceFilter = typeof flags.source === 'string' && flags.source.trim()
+      ? flags.source.trim().toLowerCase()
+      : null;
+    const onlyUntagged = Boolean(flags.untagged);
+
+    const lib = await fetchAllLibrary(creds);
+    const filtered = lib.tracks
+      .filter((t) => {
+        if (sourceFilter && String(t.source_provider || '').toLowerCase() !== sourceFilter) return false;
+        if (onlyUntagged) {
+          const missingArtist = !String(t.artist || '').trim();
+          const missingAlbum = !String(t.album || '').trim();
+          const missingGenre = !String(t.genre || '').trim();
+          if (!missingArtist && !missingAlbum && !missingGenre) return false;
+        }
+        return true;
+      })
+      .slice(0, limit);
+
+    out({ ok: true, count: filtered.length, tracks: filtered }, flags.json, (r) => {
+      if (r.count === 0) {
+        process.stdout.write('No matching tracks.\n');
+        return;
+      }
+      for (const t of r.tracks) {
+        const src = t.source_provider ? ` src=${t.source_provider}` : '';
+        process.stdout.write(
+          `${t.id}  ${t.title} — ${t.artist || 'Unknown'}${t.album ? ` (${t.album})` : ''} [rev ${t.revision}${src}]\n`,
+        );
+      }
+    });
+    return;
+  }
+
   if (sub === 'edit') {
-    if (!trackId) throw new CliError('USAGE', 'Usage: music-cli track edit <id> [fields...]', EXIT_CODES.USAGE);
+    if (!trackId) throw new CliError('USAGE', 'Usage: music-cli track edit <id> [fields...] [--artwork <path>]', EXIT_CODES.USAGE);
     const creds = requireCreds();
     const overrides = parseTrackOverrides(flags);
-    if (Object.keys(overrides).length === 0) {
-      throw new CliError('USAGE', 'Provide at least one field to update (--title, --artist, --album, --genre, --year, --bpm, --energy, --moods).', EXIT_CODES.USAGE);
-    }
-    let baseRevision = parseOptNumber(flags['base-revision'], 'base-revision', { int: true, min: 1 });
-    if (baseRevision === undefined) {
-      const current = unwrapApiResponse(
-        await apiRequest(creds.url, `/api/v1/tracks/${encodeURIComponent(trackId)}`, { token: creds.token }),
-        'Failed to fetch track',
+    const artworkPath = typeof flags.artwork === 'string' && flags.artwork.trim() ? flags.artwork.trim() : null;
+    if (Object.keys(overrides).length === 0 && !artworkPath) {
+      throw new CliError(
+        'USAGE',
+        'Provide at least one field to update (--title, --artist, --album, --album-artist, --genre, --year, --bpm, --energy, --moods, --artwork).',
+        EXIT_CODES.USAGE,
       );
-      baseRevision = Number(current.track.revision);
     }
-    const updated = unwrapApiResponse(
-      await apiRequest(creds.url, `/api/v1/tracks/${encodeURIComponent(trackId)}`, {
-        method: 'PATCH',
-        token: creds.token,
-        body: { baseRevision, ...overrides },
-      }),
-      'Failed to update track',
-    );
-    out({ ok: true, track: updated.track }, flags.json, (r) => {
-      process.stdout.write(`Updated track ${r.track.id}: "${r.track.title}" (rev ${r.track.revision})\n`);
+
+    // Validate and prepare artwork BEFORE issuing metadata PATCH so bad artwork never leaves a partial update.
+    const webpBuf = artworkPath ? loadArtworkWebpBuffer(artworkPath) : null;
+
+    let track = null;
+    if (Object.keys(overrides).length > 0) {
+      let baseRevision = parseOptNumber(flags['base-revision'], 'base-revision', { int: true, min: 1 });
+      if (baseRevision === undefined) {
+        const current = unwrapApiResponse(
+          await apiRequest(creds.url, `/api/v1/tracks/${encodeURIComponent(trackId)}`, { token: creds.token }),
+          'Failed to fetch track',
+        );
+        baseRevision = Number(current.track.revision);
+      }
+      const updated = unwrapApiResponse(
+        await apiRequest(creds.url, `/api/v1/tracks/${encodeURIComponent(trackId)}`, {
+          method: 'PATCH',
+          token: creds.token,
+          body: { baseRevision, ...overrides },
+        }),
+        'Failed to update track',
+      );
+      track = updated.track;
+    }
+
+    let artworkUpdated = false;
+    let artworkId = null;
+    if (webpBuf) {
+      const artRes = unwrapApiResponse(
+        await apiRequest(creds.url, `/api/v1/tracks/${encodeURIComponent(trackId)}/artwork`, {
+          method: 'PUT',
+          token: creds.token,
+          headers: { 'content-type': 'image/webp' },
+          rawBody: webpBuf,
+        }),
+        'Failed to update track artwork',
+      );
+      track = artRes.track;
+      artworkUpdated = true;
+      artworkId = artRes.artworkId;
+    }
+
+    out({ ok: true, track, artworkUpdated, ...(artworkId ? { artworkId } : {}) }, flags.json, (r) => {
+      process.stdout.write(
+        `Updated track ${r.track.id}: "${r.track.title}" (rev ${r.track.revision}${r.artworkUpdated ? ', artwork updated' : ''})\n`,
+      );
     });
     return;
   }
@@ -552,7 +673,7 @@ async function cmdTrack(positionals, flags) {
     return;
   }
 
-  throw new CliError('USAGE', 'Usage: music-cli track <edit|delete> <id> [options]', EXIT_CODES.USAGE);
+  throw new CliError('USAGE', 'Usage: music-cli track <list|edit|delete> ...', EXIT_CODES.USAGE);
 }
 
 async function cmdPlaylist(positionals, flags) {
@@ -921,8 +1042,10 @@ function printHelp() {
       '  import <source> [--playlist <nameOrId>] [--dry-run] [--title ...] [--artist ...]',
       '         [--album ...] [--genre ...] [--year ...] [--moods a,b] [--bpm ...] [--energy ...]',
       '  search <query>',
-      '  track edit <id> [--title ...] [--artist ...] [--album ...] [--genre ...]',
-      '             [--year ...] [--bpm ...] [--energy ...] [--moods ...] [--base-revision N]',
+      '  track list [--untagged] [--source <provider>] [--limit N]',
+      '  track edit <id> [--title ...] [--artist ...] [--album ...] [--album-artist ...]',
+      '             [--genre ...] [--year ...] [--bpm ...] [--energy ...] [--moods ...]',
+      '             [--artwork <path>] [--base-revision N]',
       '  track delete <id>',
       '  playlist list',
       '  playlist create <name> [--description ...]',

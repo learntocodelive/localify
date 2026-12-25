@@ -144,6 +144,23 @@ export function getSliceBounds(sliceIndex, totalBytes, sliceSize = SLICE_SIZE) {
 }
 
 /**
+ * Computes exact cached byte count from cached slice indexes (handles last partial
+ * slice and out-of-order cached slices accurately).
+ */
+export function computeCachedBytes(cachedSlices, totalBytes, sliceSize = SLICE_SIZE) {
+  if (!Number.isFinite(totalBytes) || totalBytes <= 0 || !Array.isArray(cachedSlices)) return 0;
+  const totalSlices = getSliceCount(totalBytes, sliceSize);
+  const seen = new Set();
+  let bytes = 0;
+  for (const idx of cachedSlices) {
+    if (!Number.isInteger(idx) || idx < 0 || idx >= totalSlices || seen.has(idx)) continue;
+    seen.add(idx);
+    bytes += getSliceBounds(idx, totalBytes, sliceSize).length;
+  }
+  return Math.min(totalBytes, bytes);
+}
+
+/**
  * Immutable slice Cache Storage key: `/{libraryId}/{mediaId}/part-{n}`
  */
 export function sliceCacheKey(libraryId, mediaId, sliceIndex) {
@@ -334,6 +351,8 @@ export function createSliceEngine({
     indexes.sort((a, b) => a - b);
     const effectiveSliceSize = meta?.sliceSize || sliceSize;
     const totalSlices = meta ? getSliceCount(meta.totalBytes, effectiveSliceSize) : null;
+    const totalBytes = meta?.totalBytes ?? null;
+    const bytesDone = totalBytes !== null ? computeCachedBytes(indexes, totalBytes, effectiveSliceSize) : 0;
     const state =
       indexes.length === 0
         ? DOWNLOAD_STATES.ABSENT
@@ -352,7 +371,8 @@ export function createSliceEngine({
       sliceSize: effectiveSliceSize,
       cachedSlices: indexes,
       totalSlices,
-      totalBytes: meta?.totalBytes ?? null,
+      totalBytes,
+      bytesDone,
       state,
     };
   }
@@ -417,7 +437,17 @@ export function createSliceEngine({
   /**
    * Buffered single-slice loader with Cache Storage hit check and request coalescing.
    */
-  async function loadSlice({ cache, libraryId, mediaId, sliceIndex, upstreamUrl, totalBytes, knownSliceSize, signal }) {
+  async function loadSlice({
+    cache,
+    libraryId,
+    mediaId,
+    sliceIndex,
+    upstreamUrl,
+    totalBytes,
+    knownSliceSize,
+    signal,
+    onChunk,
+  }) {
     const key = sliceCacheKey(libraryId, mediaId, sliceIndex);
     const ms = mediaStats(mediaId);
 
@@ -474,7 +504,33 @@ export function createSliceEngine({
 
       const detectedTotal = parseUpstreamTotalBytes(upstreamRes);
       const contentType = upstreamRes.headers.get('content-type') || 'audio/mp4';
-      const fullBuf = new Uint8Array(await upstreamRes.arrayBuffer());
+      let fullBuf;
+      if (onChunk && upstreamRes.body && typeof upstreamRes.body.getReader === 'function') {
+        const isFullResponse = upstreamRes.status === 200;
+        const reader = upstreamRes.body.getReader();
+        const chunks = [];
+        let totalRead = 0;
+        try {
+          onChunk(0, detectedTotal, isFullResponse);
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value && value.byteLength > 0) {
+              const copy = new Uint8Array(value.byteLength);
+              copy.set(value);
+              chunks.push(copy);
+              totalRead += copy.byteLength;
+              onChunk(totalRead, detectedTotal, isFullResponse);
+            }
+          }
+        } catch (err) {
+          reader.cancel().catch(() => {});
+          throw err;
+        }
+        fullBuf = concatChunks(chunks, totalRead);
+      } else {
+        fullBuf = new Uint8Array(await upstreamRes.arrayBuffer());
+      }
       stats.upstreamBytes += fullBuf.byteLength;
       ms.upstreamBytes += fullBuf.byteLength;
 
@@ -1192,6 +1248,39 @@ export function createSliceEngine({
     const activeSliceSize = meta?.sliceSize || sliceSize;
     const targetUrl = meta?.upstreamUrl || upstreamUrl || resolveUpstreamUrl(mediaId);
 
+    let lastEmitAt = 0;
+    let lastEmitBytes = -1;
+    let lastEmitTotal = null;
+
+    function emitProgress(payload, { force = false } = {}) {
+      if (!onProgress) return;
+      const now = Date.now();
+      const totalChanged = payload.totalBytes !== lastEmitTotal && payload.totalBytes !== null;
+      const byteDelta = payload.bytesDone - lastEmitBytes;
+      if (!force && !totalChanged && now - lastEmitAt < 100 && byteDelta < 64 * 1024) return;
+      lastEmitAt = now;
+      lastEmitBytes = payload.bytesDone;
+      lastEmitTotal = payload.totalBytes;
+      onProgress(payload);
+    }
+
+    let baseCached = await getCachedSliceIndexes(libraryId, mediaId);
+
+    const makeChunkReporter = (cachedSliceCount, cachedBytesBefore, knownTotal, sliceCount) => (received, detectedTotal, isFullResponse) => {
+      const effectiveTotal = knownTotal ?? detectedTotal ?? null;
+      const effectiveTotalSlices = sliceCount ?? (effectiveTotal !== null ? getSliceCount(effectiveTotal, activeSliceSize) : null);
+      const rawDone = isFullResponse ? Math.max(cachedBytesBefore, received) : cachedBytesBefore + received;
+      const bytesDone = effectiveTotal !== null ? Math.min(effectiveTotal, rawDone) : rawDone;
+      emitProgress({
+        mediaId,
+        cachedSlices: cachedSliceCount,
+        totalSlices: effectiveTotalSlices,
+        totalBytes: effectiveTotal,
+        bytesDone,
+        state: DOWNLOAD_STATES.PARTIAL,
+      });
+    };
+
     // Ensure metadata + slice 0 exist first
     if (!meta || !(await cache.match(sliceCacheKey(libraryId, mediaId, 0)))) {
       await loadSlice({
@@ -1203,6 +1292,14 @@ export function createSliceEngine({
         totalBytes: meta?.totalBytes ?? null,
         knownSliceSize: activeSliceSize,
         signal,
+        onChunk: onProgress
+          ? makeChunkReporter(
+              baseCached.cachedSlices.length,
+              baseCached.bytesDone,
+              meta?.totalBytes ?? null,
+              meta ? getSliceCount(meta.totalBytes, activeSliceSize) : null,
+            )
+          : undefined,
       });
       meta = await readMeta(cache, libraryId, mediaId);
     }
@@ -1211,18 +1308,20 @@ export function createSliceEngine({
 
     const totalSlices = getSliceCount(meta.totalBytes, activeSliceSize);
     const limit = Math.min(totalSlices, maxSlices);
-    if (onProgress) {
-      const current = await getCachedSliceIndexes(libraryId, mediaId);
-      onProgress({
+    baseCached = await getCachedSliceIndexes(libraryId, mediaId);
+    emitProgress(
+      {
         mediaId,
-        cachedSlices: current.cachedSlices.length,
+        cachedSlices: baseCached.cachedSlices.length,
         totalSlices,
         totalBytes: meta.totalBytes,
-        bytesDone: Math.min(meta.totalBytes, current.cachedSlices.length * activeSliceSize),
-        state: current.state,
-      });
-    }
+        bytesDone: baseCached.bytesDone,
+        state: baseCached.state,
+      },
+      { force: true },
+    );
 
+    const cachedSet = new Set(baseCached.cachedSlices);
     for (let i = 1; i < limit; i += 1) {
       if (offlineOnly || signal?.aborted) {
         const current = await getCachedSliceIndexes(libraryId, mediaId);
@@ -1233,6 +1332,8 @@ export function createSliceEngine({
           ...current,
         };
       }
+      if (cachedSet.has(i)) continue;
+      const beforeSlice = await getCachedSliceIndexes(libraryId, mediaId);
       await loadSlice({
         cache,
         libraryId,
@@ -1242,18 +1343,23 @@ export function createSliceEngine({
         totalBytes: meta.totalBytes,
         knownSliceSize: activeSliceSize,
         signal,
+        onChunk: onProgress
+          ? makeChunkReporter(beforeSlice.cachedSlices.length, beforeSlice.bytesDone, meta.totalBytes, totalSlices)
+          : undefined,
       });
-      if (onProgress) {
-        const current = await getCachedSliceIndexes(libraryId, mediaId);
-        onProgress({
+      cachedSet.add(i);
+      const current = await getCachedSliceIndexes(libraryId, mediaId);
+      emitProgress(
+        {
           mediaId,
           cachedSlices: current.cachedSlices.length,
           totalSlices,
           totalBytes: meta.totalBytes,
-          bytesDone: Math.min(meta.totalBytes, current.cachedSlices.length * activeSliceSize),
+          bytesDone: current.bytesDone,
           state: current.state,
-        });
-      }
+        },
+        { force: true },
+      );
     }
 
     const status = await getCachedSliceIndexes(libraryId, mediaId);

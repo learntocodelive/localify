@@ -601,7 +601,99 @@ test('music-cli end-to-end subprocess workflow against live Worker + node:sqlite
     assert.equal(searchJson.count, 1);
     assert.equal(searchJson.tracks[0].id, track1Id);
 
-    // 8. track edit
+    // 8. Simulate a direct web UI upload (minimal metadata, source_provider='web_upload'),
+    // then verify the agent can discover it with `track list --source web_upload --untagged`
+    // and set title/artist/album/album-artist/genre/artwork via `track edit`.
+    const webBytes = Buffer.from([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00]);
+    const webSha = await sha256Hex(webBytes);
+    const webAuthHeaders = { origin: srv.baseUrl, cookie: ownerCookie, 'x-csrf-token': ownerCsrf };
+    const webResvRes = await fetch(`${srv.baseUrl}/api/v1/uploads`, {
+      method: 'POST',
+      headers: { ...webAuthHeaders, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sha256: webSha,
+        bytes: webBytes.byteLength,
+        mime: 'audio/mpeg',
+        codec: 'mp3',
+        title: 'raw upload demo',
+        durationMs: 0,
+        sourceProvider: 'web_upload',
+      }),
+    });
+    assert.equal(webResvRes.status, 201);
+    const webUploadId = (await webResvRes.json()).upload.id;
+
+    const webPutRes = await fetch(`${srv.baseUrl}/api/v1/uploads/${webUploadId}/audio`, {
+      method: 'PUT',
+      headers: { ...webAuthHeaders, 'content-type': 'audio/mpeg' },
+      body: webBytes,
+    });
+    assert.equal(webPutRes.status, 200);
+
+    const webCommitRes = await fetch(`${srv.baseUrl}/api/v1/uploads/${webUploadId}/commit`, {
+      method: 'POST',
+      headers: { ...webAuthHeaders, 'content-type': 'application/json' },
+      body: JSON.stringify({ title: 'raw upload demo', durationMs: 0, sourceProvider: 'web_upload' }),
+    });
+    assert.equal(webCommitRes.status, 201);
+    const webTrackId = (await webCommitRes.json()).track.id;
+
+    const untagged = await runCliAsync(['track', 'list', '--source', 'web_upload', '--untagged', '--json'], cliEnv);
+    assert.equal(untagged.status, 0, untagged.stdout);
+    const untaggedJson = JSON.parse(untagged.stdout);
+    assert.equal(untaggedJson.count, 1);
+    assert.equal(untaggedJson.tracks[0].id, webTrackId);
+
+    // Bad --artwork path fails before PATCH so metadata/revision stay untouched
+    const badArtEdit = await runCliAsync(
+      ['track', 'edit', webTrackId, '--title', 'Should Not Apply', '--artwork', path.join(tmpDir, 'missing.webp'), '--json'],
+      cliEnv,
+    );
+    assert.equal(badArtEdit.status, 1, badArtEdit.stdout);
+    const stillOld = await fetch(`${srv.baseUrl}/api/v1/tracks/${webTrackId}`, {
+      headers: { cookie: ownerCookie },
+    });
+    const stillOldJson = await stillOld.json();
+    assert.equal(stillOldJson.track.title, 'raw upload demo');
+    assert.equal(stillOldJson.track.revision, 1);
+
+    const webpPath = path.join(tmpDir, 'cover.webp');
+    fs.writeFileSync(
+      webpPath,
+      Buffer.from([
+        0x52, 0x49, 0x46, 0x46, 0x10, 0x00, 0x00, 0x00,
+        0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x20,
+      ]),
+    );
+    const webEdit = await runCliAsync(
+      [
+        'track', 'edit', webTrackId,
+        '--title', 'Proper Song Title',
+        '--artist', 'Neon Artist',
+        '--album', 'Midnight Tape',
+        '--album-artist', 'Neon Artist',
+        '--genre', 'Indie',
+        '--artwork', webpPath,
+        '--json',
+      ],
+      cliEnv,
+    );
+    assert.equal(webEdit.status, 0, webEdit.stdout);
+    const webEditJson = JSON.parse(webEdit.stdout);
+    assert.equal(webEditJson.track.title, 'Proper Song Title');
+    assert.equal(webEditJson.track.artist, 'Neon Artist');
+    assert.equal(webEditJson.track.album, 'Midnight Tape');
+    assert.equal(webEditJson.track.album_artist, 'Neon Artist');
+    assert.equal(webEditJson.track.genre, 'Indie');
+    assert.equal(webEditJson.artworkUpdated, true);
+    assert.equal(webEditJson.track.artwork_id, webEditJson.artworkId);
+    assert.equal(webEditJson.track.revision, 3);
+
+    const untaggedAfter = await runCliAsync(['track', 'list', '--source', 'web_upload', '--untagged', '--json'], cliEnv);
+    assert.equal(untaggedAfter.status, 0, untaggedAfter.stdout);
+    assert.equal(JSON.parse(untaggedAfter.stdout).count, 0);
+
+    // Existing track1 edit (used by playlist curate below)
     const edit = await runCliAsync(['track', 'edit', track1Id, '--bpm', '118', '--moods', 'night,drive', '--json'], cliEnv);
     assert.equal(edit.status, 0, edit.stdout);
     const editJson = JSON.parse(edit.stdout);
@@ -647,7 +739,7 @@ test('music-cli end-to-end subprocess workflow against live Worker + node:sqlite
     const exp = await runCliAsync(['export', '--out', exportPath, '--json'], cliEnv);
     assert.equal(exp.status, 0, exp.stdout);
     const expData = JSON.parse(fs.readFileSync(exportPath, 'utf8'));
-    assert.equal(expData.tracks.length, 2);
+    assert.equal(expData.tracks.length, 3);
     assert.equal(expData.playlists.length, 2);
 
     // 12. uploads resume (seed pending journal entry pointing to wav1 -> resumes via dedup & clears)

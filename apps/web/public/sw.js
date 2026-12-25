@@ -14,7 +14,7 @@ import {
   createSliceEngine,
 } from './vendor/media-cache/index.js';
 
-const SHELL_CACHE_NAME = 'localify-shell-v8';
+const SHELL_CACHE_NAME = 'localify-shell-v10';
 
 const SHELL_ASSETS = [
   '/',
@@ -28,6 +28,7 @@ const SHELL_ASSETS = [
   '/ui/kit/player.css',
   '/ui/kit/player.js',
   '/ui/kit/settings.js',
+  '/ui/kit/upload.js',
   '/app.js',
   '/manifest.webmanifest',
   '/apple-touch-icon.png',
@@ -51,6 +52,7 @@ const SHELL_ASSETS = [
 const ARTWORK_PREFIX = '/api/v1/artwork/';
 const eventBuffer = [];
 const MAX_EVENTS = 120;
+const activePrefetches = new Map();
 
 function broadcast(payload) {
   self.clients
@@ -200,14 +202,42 @@ self.addEventListener('message', (event) => {
             break;
           }
           case 'PREFETCH_TRACK': {
-            const result = await engine.prefetchTrack({
-              libraryId: msg.libraryId,
-              mediaId: msg.mediaId,
-              upstreamUrl: msg.upstreamUrl,
-              maxSlices: msg.maxSlices ?? Infinity,
-              onProgress: (p) => broadcast({ type: 'LOCALIFY_DOWNLOAD_PROGRESS', progress: p }),
-            });
-            reply({ ok: true, result });
+            const prefetchKey = `${msg.libraryId}:${msg.mediaId}`;
+            const prior = activePrefetches.get(prefetchKey);
+            if (prior) prior.abort();
+            const controller = new AbortController();
+            activePrefetches.set(prefetchKey, controller);
+            try {
+              const result = await engine.prefetchTrack({
+                libraryId: msg.libraryId,
+                mediaId: msg.mediaId,
+                upstreamUrl: msg.upstreamUrl,
+                maxSlices: msg.maxSlices ?? Infinity,
+                signal: controller.signal,
+                onProgress: (p) => {
+                  if (!controller.signal.aborted) {
+                    broadcast({ type: 'LOCALIFY_DOWNLOAD_PROGRESS', progress: p });
+                  }
+                },
+              });
+              reply({ ok: true, result });
+            } finally {
+              if (activePrefetches.get(prefetchKey) === controller) {
+                activePrefetches.delete(prefetchKey);
+              }
+            }
+            break;
+          }
+          case 'CANCEL_PREFETCH': {
+            const prefetchKey = `${msg.libraryId}:${msg.mediaId}`;
+            const controller = activePrefetches.get(prefetchKey);
+            if (controller) {
+              controller.abort();
+              activePrefetches.delete(prefetchKey);
+              reply({ ok: true, cancelled: true });
+            } else {
+              reply({ ok: true, cancelled: false });
+            }
             break;
           }
           case 'CLEAR_MEDIA_CACHE': {

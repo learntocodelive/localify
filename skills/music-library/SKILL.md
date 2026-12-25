@@ -41,15 +41,17 @@ Use `music-cli` (always with `--json`) to inspect, import, tag, and curate a sel
    - Exact SHA-256 audio duplicates are automatically reused on the server (`dedupReusedMedia: true`).
    - Soft metadata warnings (`DUPLICATE_SOURCE_ID`, `POSSIBLE_DUPLICATE_METADATA`) are **never** auto-merged; report them to the user and ask before creating or deleting tracks.
 
-6. **Search, edit & curate**:
+6. **Search, inspect uploaded songs, edit & curate**:
    ```bash
    music-cli search "synthwave" --json
-   music-cli track edit <id> --genre "Synthwave" --moods "night,drive" --json
+   music-cli track list --source web_upload --untagged --json
+   music-cli track edit <id> --title "Midnight City" --artist "M83" --album "Hurry Up, We're Dreaming" --album-artist "M83" --genre "Synthwave" --moods "night,drive" --artwork /path/to/cover.jpg --json
    music-cli playlist list --json
    music-cli playlist create "Night Drive" --json
    music-cli playlist curate "Night Drive" --mood "night" --energy-min 0.5 --limit 25 --json
    music-cli playlist reorder "Night Drive" <itemId> --before <otherItemId> --json
    ```
+   Songs uploaded directly from the web UI are tagged with `source_provider: "web_upload"` and may have only a filename-derived title with missing artist, album, genre, or artwork. Use `music-cli track list --untagged --json` to find tracks missing `artist`, `album`, or `genre` (or `music-cli track list --source web_upload --json` to inspect all web-uploaded tracks, including ones missing artwork), then update their metadata and cover art with `music-cli track edit`.
 
 7. **Recover interrupted uploads & export**:
    ```bash

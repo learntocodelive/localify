@@ -63,9 +63,12 @@ export function mount() {
           <strong id="conflicts-banner-text"></strong>
           <button id="open-conflicts-btn" class="btn" type="button">Review edits</button>
         </div>
-        <div id="queue-banner" class="banner" hidden>
-          <span id="queue-banner-text" role="status"></span>
-          <button id="cancel-downloads-btn" class="btn" type="button">Cancel downloads</button>
+        <div id="queue-banner" class="banner queue-banner" hidden>
+          <div class="queue-banner-row">
+            <span id="queue-banner-text" class="tabular" role="status"></span>
+            <button id="cancel-downloads-btn" class="btn" type="button">Cancel downloads</button>
+          </div>
+          <div class="meter" aria-hidden="true"><span id="queue-banner-fill"></span></div>
         </div>
         ${library}${settingsViews}
       </main>

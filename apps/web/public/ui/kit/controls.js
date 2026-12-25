@@ -3,6 +3,7 @@ const paths = {
   copy: 'M8 8h12v13H8zM4 16V3h12',
   library: 'M4 4v16M9 4v16m5-15 5 15',
   download: 'M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5',
+  upload: 'M12 15V3m-5 5 5-5 5 5M4 15v5h16v-5',
   saved: 'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M8 12l3 3 5-6',
   account: 'M16 8a4 4 0 1 1-8 0 4 4 0 0 1 8 0ZM4 21a8 6 0 0 1 16 0',
   plus: 'M5 12h14M12 5v14', close: 'M6 6l12 12M18 6 6 18',
@@ -92,6 +93,14 @@ export function showToast(message, ms = 2800) {
 export function fmtTime(sec) {
   const total = Number.isFinite(sec) && sec > 0 ? Math.floor(sec) : 0;
   return Math.floor(total / 60) + ':' + String(total % 60).padStart(2, '0');
+}
+
+export function fmtBytes(bytes) {
+  if (!Number.isFinite(bytes)) return '—';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
 }
 
 export function trackCount(n) {

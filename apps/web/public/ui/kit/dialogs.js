@@ -97,6 +97,67 @@ export const dialogs = `
   </div>
 </dialog>
 
+<!-- Upload Song Modal -->
+<dialog id="upload-modal" aria-labelledby="upload-modal-title">
+  <div class="modal-card">
+    <div class="row between">
+      <h2 id="upload-modal-title">Upload song</h2>
+      ${tool('upload-modal-close', 'Close', 'close')}
+    </div>
+    <form id="upload-form" class="modal-form">
+      <label id="upload-dropzone" class="upload-dropzone" for="up-file">
+        <input id="up-file" type="file" accept=".mp3,.m4a,.aac,.mp4,.wav,.flac,.ogg,.opus,.webm,audio/*" />
+        <strong id="upload-file-label">Choose an audio file</strong>
+        <span id="upload-file-meta" class="muted small">MP3, M4A, AAC, WAV, FLAC, OGG, Opus, or WebM · up to 25 MiB</span>
+      </label>
+      <label class="field">
+        <span class="small muted">Title</span>
+        <input id="up-title" class="input" type="text" maxlength="240" placeholder="Defaults to filename" />
+      </label>
+      <p class="muted small">You can leave details blank and edit them later or ask your agent.</p>
+      <details id="up-details" class="upload-details">
+        <summary class="small">Optional details</summary>
+        <div class="upload-details-fields">
+          <div class="field-grid">
+            <label class="field">
+              <span class="small muted">Artist</span>
+              <input id="up-artist" class="input" type="text" maxlength="240" placeholder="Set later" />
+            </label>
+            <label class="field">
+              <span class="small muted">Album</span>
+              <input id="up-album" class="input" type="text" maxlength="240" placeholder="Set later" />
+            </label>
+          </div>
+          <div class="field-grid">
+            <label class="field">
+              <span class="small muted">Genre</span>
+              <input id="up-genre" class="input" type="text" maxlength="100" />
+            </label>
+            <label class="field">
+              <span class="small muted">Year</span>
+              <input id="up-year" class="input" type="number" min="1850" max="2200" step="1" />
+            </label>
+          </div>
+          <label class="field">
+            <span class="small muted">Playlist</span>
+            <select id="up-playlist" class="input"></select>
+          </label>
+          <label class="field">
+            <span class="small muted">Cover image</span>
+            <input id="up-cover" class="input" type="file" accept="image/*" />
+          </label>
+        </div>
+      </details>
+      <div id="upload-progress" class="inline-msg" role="status" hidden></div>
+      <div id="upload-form-msg" role="alert" class="inline-msg err" hidden></div>
+      <div class="row between form-actions">
+        <button id="upload-modal-cancel" class="btn" type="button">Cancel</button>
+        <button id="upload-submit" class="btn primary" type="submit">Upload song</button>
+      </div>
+    </form>
+  </div>
+</dialog>
+
 <!-- Sync Conflict Resolution Modal -->
 <dialog id="conflicts-modal" aria-labelledby="conflicts-modal-title">
   <div class="modal-card">
@@ -217,4 +278,35 @@ export function showTrackEditor(track, moods) {
   $('track-form-msg').hidden = true;
   $('track-modal').showModal();
   $('tr-title').focus();
+}
+
+export function resetUploadModal(playlists = [], activePlaylistId = null) {
+  $('upload-form').reset();
+  $('upload-file-label').textContent = 'Choose an audio file';
+  $('upload-file-meta').textContent = 'MP3, M4A, AAC, WAV, FLAC, OGG, Opus, or WebM · up to 25 MiB';
+  $('upload-dropzone').classList.remove('has-file', 'is-dragover');
+  $('upload-progress').hidden = true;
+  $('upload-progress').textContent = '';
+  $('upload-form-msg').hidden = true;
+  $('upload-form-msg').textContent = '';
+  $('upload-submit').disabled = false;
+  $('up-details').open = false;
+
+  const select = $('up-playlist');
+  const none = document.createElement('option');
+  none.value = '';
+  none.textContent = 'None';
+  select.replaceChildren(none, ...playlists.map((pl) => {
+    const opt = document.createElement('option');
+    opt.value = pl.id;
+    opt.textContent = pl.name;
+    if (pl.id === activePlaylistId) opt.selected = true;
+    return opt;
+  }));
+}
+
+export function showUploadModal(playlists = [], activePlaylistId = null) {
+  resetUploadModal(playlists, activePlaylistId);
+  $('upload-modal').showModal();
+  $('up-file').focus?.();
 }

@@ -48,8 +48,9 @@ function encodeS3Path(pathname) {
   return pathname.split('/').map(rfc3986Encode).join('/');
 }
 
-export function mediaObjectKey(mediaId) {
-  return `media/${mediaId}.m4a`;
+export function mediaObjectKey(mediaId, ext = 'm4a') {
+  const cleanExt = String(ext || 'm4a').toLowerCase().replace(/[^a-z0-9]/g, '') || 'm4a';
+  return `media/${mediaId}.${cleanExt}`;
 }
 
 export function artworkObjectKey(artworkId) {

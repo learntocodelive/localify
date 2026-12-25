@@ -1,4 +1,5 @@
-import { $, action, node, toggle } from './controls.js';
+import { $, action, fmtBytes, node, toggle } from './controls.js';
+export { fmtBytes };
 
 export const settingsViews = `
 <!-- Offline & Storage Tab -->
@@ -13,6 +14,10 @@ export const settingsViews = `
       <button id="clear-cache-btn" class="btn danger" type="button">Clear downloads</button>
     </div>
     <div id="offline-summary" class="muted small"></div>
+    <div id="offline-progress-wrap" class="offline-progress" hidden>
+      <div id="offline-progress-text" class="small tabular muted" role="status"></div>
+      <div class="meter" aria-hidden="true"><span id="offline-progress-fill"></span></div>
+    </div>
   </div>
 
   <div class="card">
@@ -283,23 +288,38 @@ export function renderDownloadSummary(complete, partial, total) {
   $('offline-summary').textContent = `${complete} complete, ${partial} partial, ${total - complete - partial} not downloaded.`;
 }
 
-export function fmtBytes(bytes) {
-  if (!Number.isFinite(bytes)) return '—';
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
-}
-
 export function renderDownloads(info) {
-  $('offline-cancel-btn').hidden = info.active + info.pending === 0;
+  const busy = info.active + info.pending > 0;
+  $('offline-cancel-btn').hidden = !busy;
   const banner = $('queue-banner');
-  if (info.active === 0 && info.pending === 0) {
+  const offlineWrap = $('offline-progress-wrap');
+  if (!busy) {
     banner.hidden = true;
+    if (offlineWrap) offlineWrap.hidden = true;
     return;
   }
+  const totalTracks = info.totalTracks || (info.active + info.pending);
+  const completedTracks = info.completedTracks || 0;
+  const pct = Number.isFinite(info.pct) ? Math.max(0, Math.min(100, info.pct)) : 0;
+  let text;
+  if (info.hasBytes && info.totalBytes > 0) {
+    const scope = totalTracks > 1 ? `${Math.min(totalTracks, completedTracks + 1)} of ${totalTracks} · ` : '';
+    text = `Downloading ${scope}${pct}% (${fmtBytes(info.bytesDone)} / ${fmtBytes(info.totalBytes)} · ${fmtBytes(info.remainingBytes)} left)`;
+  } else if (pct > 0) {
+    const scope = totalTracks > 1 ? `${Math.min(totalTracks, completedTracks + 1)} of ${totalTracks} · ` : '';
+    text = `Downloading ${scope}${pct}%`;
+  } else {
+    text = `Downloading ${info.active} active, ${info.pending} queued…`;
+  }
   banner.hidden = false;
-  $('queue-banner-text').textContent = `Downloading ${info.active} active, ${info.pending} queued…`;
+  $('queue-banner-text').textContent = text;
+  const fill = $('queue-banner-fill');
+  if (fill) fill.style.width = `${pct}%`;
+  if (offlineWrap) {
+    offlineWrap.hidden = false;
+    $('offline-progress-text').textContent = text;
+    $('offline-progress-fill').style.width = `${pct}%`;
+  }
 }
 
 export function selectedScopes() {

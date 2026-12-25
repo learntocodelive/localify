@@ -39,7 +39,7 @@ export function exitCodeForError(code, status = 0) {
 export async function apiRequest(
   baseUrl,
   pathname,
-  { method = 'GET', token = null, body = undefined, headers = {}, timeoutMs = 30_000, fetchFn = fetch } = {},
+  { method = 'GET', token = null, body = undefined, rawBody = undefined, headers = {}, timeoutMs = 30_000, fetchFn = fetch } = {},
 ) {
   const base = String(baseUrl).replace(/\/+$/, '');
   const reqHeaders = new Headers(headers);
@@ -47,7 +47,9 @@ export async function apiRequest(
     reqHeaders.set('authorization', `Bearer ${token}`);
   }
   let payload;
-  if (body !== undefined) {
+  if (rawBody !== undefined) {
+    payload = rawBody;
+  } else if (body !== undefined) {
     reqHeaders.set('content-type', 'application/json');
     payload = JSON.stringify(body);
   }

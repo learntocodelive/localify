@@ -68,9 +68,11 @@ main > section { animation: enter var(--ease); }
 .number, .duration { text-align: center; }
 .duration { display: grid; place-items: center; }
 .track-row {
+  position: relative; overflow: hidden;
   font-size: .9rem; height: 70px; cursor: pointer; border-radius: 12px; transition: background var(--ease);
   content-visibility: auto; contain-intrinsic-height: 70px;
 }
+.track-row.has-dl-meta { height: auto; min-height: 70px; padding-block: 8px; }
 .track-main {
   display: grid; align-items: center; gap: 0; text-align: left; height: 100%; font-weight: 400;
   grid-column: span 2; grid-template-columns: 44px 46px 1fr; border-radius: 10px;
@@ -83,6 +85,10 @@ main > section { animation: enter var(--ease); }
 .cover img { width: 100%; height: 100%; }
 .overlay { position: absolute; inset: 0; display: grid; place-items: center; color: #fff; background: #18251d66; opacity: 0; transition: opacity var(--ease); }
 .track-progress { position: absolute; left: 0; bottom: 0; height: 3px; background: #f78847; }
+.track-row-progress { position: absolute; left: 0; bottom: 0; height: 2px; background: var(--accent); transition: width 120ms linear; pointer-events: none; }
+.track-row[data-dl-state=PARTIAL] .track-row-progress { background: var(--pine); opacity: .65; }
+.track-download-meta { font-size: .77rem; color: var(--muted); margin-top: 2px; }
+.track-row[data-dl-state=busy] .track-download-meta { color: var(--accent); }
 .track-row.active { background: var(--tint); color: var(--pine); }
 .track-row.active strong { color: var(--pine); }
 .track-row.active .overlay, .track-main:focus-visible .overlay { opacity: 1; }
@@ -171,6 +177,7 @@ main > section { animation: enter var(--ease); }
   .list-tools h2 { font-size: 1.16rem; }
   .list-tools .btn { padding: 0 4px; font-size: .84rem; }
   .track-grid { grid-template-columns: 1fr 44px 44px 44px; height: 66px; }
+  .track-row.has-dl-meta { height: auto; min-height: 66px; }
   .track-main { grid-column: span 1; grid-template-columns: 46px 1fr; }
   .track-info { padding: 0 6px 0 12px; }
   .track-row .tool { width: 44px; }

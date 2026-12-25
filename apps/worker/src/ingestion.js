@@ -12,6 +12,7 @@ import {
   MAX_TRACK_BYTES,
   TOMBSTONE_RETENTION_MS,
   UPLOAD_TTL_MS,
+  audioExtFromMime,
   isValidUuid,
   isValidWebpHeader,
   jsonError,
@@ -228,7 +229,7 @@ export async function handleCreateUpload(request, env, actor, body) {
 
   const uploadId = crypto.randomUUID();
   const mediaId = crypto.randomUUID();
-  const objectKey = mediaObjectKey(mediaId);
+  const objectKey = mediaObjectKey(mediaId, audioExtFromMime(input.mime));
   const expiresAt = nowMs + UPLOAD_TTL_MS;
 
   await env.DB.prepare(
@@ -750,6 +751,144 @@ export async function handlePatchTrack(env, trackId, body) {
   }
   const updated = await env.DB.prepare(`SELECT * FROM tracks WHERE id = ?`).bind(trackId).first();
   return jsonOk({ track: updated });
+}
+
+export async function handleUpdateTrackArtwork(request, env, trackId) {
+  if (!isValidUuid(trackId)) return jsonError(ERROR_CODES.BAD_REQUEST, 'Invalid track ID.', 400);
+
+  const existing = await env.DB.prepare(`SELECT id, revision, deleted_at FROM tracks WHERE id = ?`)
+    .bind(trackId)
+    .first();
+  if (!existing || existing.deleted_at !== null) {
+    return jsonError(ERROR_CODES.NOT_FOUND, 'Track not found.', 404);
+  }
+
+  const ct = (request.headers.get('content-type') || '').toLowerCase().split(';')[0].trim();
+  if (ct !== 'image/webp') {
+    return jsonError(ERROR_CODES.UNSUPPORTED_MEDIA_TYPE, 'Artwork must be image/webp.', 415);
+  }
+
+  const contentLength = Number.parseInt(request.headers.get('content-length') || '0', 10);
+  if (contentLength > MAX_ARTWORK_BYTES) {
+    return jsonError(
+      ERROR_CODES.PAYLOAD_TOO_LARGE,
+      `Artwork must be at most ${MAX_ARTWORK_BYTES} bytes.`,
+      413,
+    );
+  }
+
+  const payload = await request.arrayBuffer();
+  if (payload.byteLength === 0) {
+    return jsonError(ERROR_CODES.UNPROCESSABLE, 'Artwork body cannot be empty.', 422);
+  }
+  if (payload.byteLength > MAX_ARTWORK_BYTES) {
+    return jsonError(
+      ERROR_CODES.PAYLOAD_TOO_LARGE,
+      `Artwork must be at most ${MAX_ARTWORK_BYTES} bytes.`,
+      413,
+    );
+  }
+  if (!isValidWebpHeader(payload)) {
+    return jsonError(ERROR_CODES.UNPROCESSABLE, 'Invalid WebP file header.', 422);
+  }
+
+  const artSha = await sha256Hex(payload);
+  let existingArt = await env.DB.prepare(`SELECT id, object_key, bytes, mime FROM artwork WHERE sha256 = ?`)
+    .bind(artSha)
+    .first();
+
+  const nowMs = Date.now();
+  const baseRevision = Number(existing.revision);
+  const nextRevision = baseRevision + 1;
+  let artworkId;
+  let newObjectKey = null;
+  let dedupReusedArtwork = false;
+  let insertedArtwork = false;
+
+  if (existingArt) {
+    artworkId = existingArt.id;
+    dedupReusedArtwork = true;
+  } else {
+    const storage = createStorageAdapter(env);
+    if (!storage.configured) {
+      return jsonError(ERROR_CODES.STORAGE_NOT_CONFIGURED, 'Storage backend is not configured.', 503);
+    }
+    artworkId = crypto.randomUUID();
+    newObjectKey = artworkObjectKey(artworkId);
+    const putRes = await storage.put(newObjectKey, payload, {
+      contentType: 'image/webp',
+      sha256: artSha,
+      contentLength: payload.byteLength,
+    });
+    if (!putRes.ok) {
+      return jsonError(ERROR_CODES.INTERNAL_ERROR, `Artwork upload failed (HTTP ${putRes.status}).`, 502);
+    }
+    try {
+      await recordUsage(env.DB, 'write_ops', 1);
+    } catch {
+      // Non-blocking after storage PUT succeeded
+    }
+    try {
+      await env.DB.batch([
+        env.DB.prepare(
+          `INSERT INTO artwork (id, sha256, object_key, mime, bytes, created_at)
+           VALUES (?, ?, ?, 'image/webp', ?, ?)`,
+        ).bind(artworkId, artSha, newObjectKey, payload.byteLength, nowMs),
+        env.DB.prepare(
+          `INSERT INTO changes (entity_type, entity_id, revision, operation, changed_at)
+           VALUES ('artwork', ?, 1, 'upsert', ?)`,
+        ).bind(artworkId, nowMs),
+      ]);
+      insertedArtwork = true;
+    } catch {
+      // Concurrent upload of identical artwork won the UNIQUE(sha256) race; reuse it and GC the loser.
+      existingArt = await env.DB.prepare(`SELECT id, object_key, bytes, mime FROM artwork WHERE sha256 = ?`)
+        .bind(artSha)
+        .first();
+      if (!existingArt) {
+        await enqueueGc(env.DB, newObjectKey, null, nowMs).catch(() => {});
+        throw new Error('Failed to persist artwork record.');
+      }
+      await enqueueGc(env.DB, newObjectKey, null, nowMs).catch(() => {});
+      artworkId = existingArt.id;
+      newObjectKey = null;
+      dedupReusedArtwork = true;
+    }
+  }
+
+  let upd;
+  try {
+    [upd] = await env.DB.batch([
+      env.DB.prepare(
+        `UPDATE tracks SET artwork_id = ?, revision = ?, updated_at = ? WHERE id = ? AND revision = ? AND deleted_at IS NULL`,
+      ).bind(artworkId, nextRevision, nowMs, trackId, baseRevision),
+      env.DB.prepare(
+        `INSERT INTO changes (entity_type, entity_id, revision, operation, changed_at)
+         SELECT 'track', ?, ?, 'upsert', ?
+         WHERE EXISTS (SELECT 1 FROM tracks WHERE id = ? AND revision = ? AND deleted_at IS NULL)`,
+      ).bind(trackId, nextRevision, nowMs, trackId, nextRevision),
+    ]);
+  } catch (err) {
+    if (newObjectKey && !insertedArtwork) {
+      await enqueueGc(env.DB, newObjectKey, null, nowMs).catch(() => {});
+    }
+    throw err;
+  }
+
+  if (!upd?.meta?.changes) {
+    const latest = await env.DB.prepare(`SELECT id, revision, deleted_at FROM tracks WHERE id = ?`)
+      .bind(trackId)
+      .first();
+    if (!latest || latest.deleted_at !== null) {
+      return jsonError(ERROR_CODES.NOT_FOUND, 'Track not found.', 404);
+    }
+    return jsonError(ERROR_CODES.CONFLICT, 'Concurrent modification detected.', 409, {
+      currentRevision: Number(latest.revision),
+    });
+  }
+
+  const updated = await env.DB.prepare(`SELECT * FROM tracks WHERE id = ?`).bind(trackId).first();
+  return jsonOk({ track: updated, artworkId, sha256: artSha, bytes: payload.byteLength, dedupReusedArtwork });
 }
 
 export async function handleDeleteTrack(env, trackId) {

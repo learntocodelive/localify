@@ -6,6 +6,7 @@ import {
   SHELL_CACHE_NAME,
   SLICE_SIZE,
   assembleBlobFromCache,
+  computeCachedBytes,
   createDownloadManager,
   createSliceEngine,
   parseRangeHeader,
@@ -828,4 +829,139 @@ test('resume: ignore a queued old pause but respect a new native interruption', 
   t.mock.timers.tick(30000);
   assert.equal(audio.attempts, 1);
   assert.equal(player.getState().state, PLAYER_STATES.PAUSED);
+});
+
+test('media-cache: computeCachedBytes handles partial last slice, out-of-order, and duplicate indexes', () => {
+  // 2500 bytes with 1000-byte slices => slices: [0: 1000, 1: 1000, 2: 500]
+  assert.equal(computeCachedBytes([], 2500, 1000), 0);
+  assert.equal(computeCachedBytes([2], 2500, 1000), 500);
+  assert.equal(computeCachedBytes([2, 0, 2, 99, -1], 2500, 1000), 1500);
+  assert.equal(computeCachedBytes([0, 1, 2], 2500, 1000), 2500);
+  assert.equal(computeCachedBytes([0], null, 1000), 0);
+});
+
+test('media-cache: prefetchTrack emits live byte progress during slice 0 and skips cached slices', async () => {
+  const sliceSize = 160 * 1024;
+  const totalBytes = 400 * 1024;
+  const source = makePatternBytes(totalBytes);
+  const cache = createMockCache();
+  const calls = [];
+
+  const fetchFn = async (_url, init = {}) => {
+    const range = new Headers(init.headers).get('range');
+    calls.push(range);
+    const parsed = parseRangeHeader(range, totalBytes);
+    const start = parsed.start;
+    const end = parsed.end;
+    const mid = start + Math.min(64 * 1024, Math.floor((end - start + 1) / 2));
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(source.subarray(start, mid).slice());
+        controller.enqueue(source.subarray(mid, end + 1).slice());
+        controller.close();
+      },
+    });
+    return new Response(stream, {
+      status: 206,
+      headers: {
+        'content-type': 'audio/mp4',
+        'content-length': String(end - start + 1),
+        'content-range': `bytes ${start}-${end}/${totalBytes}`,
+      },
+    });
+  };
+
+  const engine = createSliceEngine({ openCache: async () => cache, fetchFn, sliceSize });
+  const events = [];
+  const res = await engine.prefetchTrack({
+    libraryId: 'libP',
+    mediaId: 'mP',
+    onProgress: (p) => events.push({ ...p }),
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.state, DOWNLOAD_STATES.COMPLETE);
+  assert.equal(res.bytesDone, totalBytes);
+  assert.equal(res.totalBytes, totalBytes);
+  // Should emit intermediate progress before slice 0 finishes
+  const firstWithTotal = events.find((e) => e.totalBytes === totalBytes && e.bytesDone === 0);
+  const midSlice0 = events.find((e) => e.cachedSlices === 0 && e.bytesDone > 0 && e.bytesDone < sliceSize);
+  assert.ok(firstWithTotal, 'expected initial progress event with totalBytes');
+  assert.ok(midSlice0, 'expected in-slice byte progress during slice 0');
+  assert.equal(events[events.length - 1].bytesDone, totalBytes);
+  assert.equal(events[events.length - 1].state, DOWNLOAD_STATES.COMPLETE);
+
+  // Partial resume: delete slice 1 only and re-prefetch => should only fetch slice 1
+  calls.length = 0;
+  await cache.delete(sliceCacheKey('libP', 'mP', 1));
+  const beforeResume = await engine.getCachedSliceIndexes('libP', 'mP');
+  assert.equal(beforeResume.bytesDone, 240 * 1024);
+  const resumeEvents = [];
+  const resumed = await engine.prefetchTrack({
+    libraryId: 'libP',
+    mediaId: 'mP',
+    onProgress: (p) => resumeEvents.push({ ...p }),
+  });
+  assert.equal(resumed.ok, true);
+  assert.deepEqual(calls, [`bytes=${sliceSize}-${sliceSize * 2 - 1}`]);
+  assert.equal(resumeEvents[0].bytesDone, 240 * 1024);
+  assert.equal(resumeEvents[resumeEvents.length - 1].bytesDone, totalBytes);
+});
+
+test('download-manager: preserves totalBytes hint and updates live progress safely', async () => {
+  let resolveDownload;
+  const manager = createDownloadManager({
+    concurrency: 1,
+    downloadFn: () =>
+      new Promise((resolve) => {
+        resolveDownload = resolve;
+      }),
+  });
+
+  manager.downloadTrack({ libraryId: 'lib1', mediaId: 't1', totalBytes: 4096 });
+  manager.downloadTrack({ libraryId: 'lib1', mediaId: 't2', totalBytes: 4096 });
+  await Promise.resolve();
+  assert.equal(manager.getStatus('lib1', 't1').active, true);
+  assert.equal(manager.getStatus('lib1', 't1').totalBytes, 4096);
+  assert.equal(manager.getStatus('lib1', 't2').queued, true);
+
+  // Progress message reporting COMPLETE while queued must keep queued=true and state=PARTIAL
+  manager.updateProgress('lib1', 't2', {
+    cachedSlices: 4,
+    totalSlices: 4,
+    bytesDone: 4096,
+    totalBytes: 4096,
+    state: DOWNLOAD_STATES.COMPLETE,
+  });
+  assert.equal(manager.getStatus('lib1', 't2').queued, true);
+  assert.equal(manager.getStatus('lib1', 't2').state, DOWNLOAD_STATES.PARTIAL);
+
+  manager.cancel('lib1', 't2');
+
+  manager.updateProgress('lib1', 't1', {
+    cachedSlices: 1,
+    totalSlices: 4,
+    bytesDone: 1024,
+    totalBytes: 4096,
+    state: DOWNLOAD_STATES.PARTIAL,
+  });
+  assert.equal(manager.getStatus('lib1', 't1').active, true);
+  assert.equal(manager.getStatus('lib1', 't1').bytesDone, 1024);
+
+  // Progress message reporting COMPLETE before RPC resolves must keep active=true and state=PARTIAL
+  manager.updateProgress('lib1', 't1', {
+    cachedSlices: 4,
+    totalSlices: 4,
+    bytesDone: 4096,
+    totalBytes: 4096,
+    state: DOWNLOAD_STATES.COMPLETE,
+  });
+  assert.equal(manager.getStatus('lib1', 't1').active, true);
+  assert.equal(manager.getStatus('lib1', 't1').state, DOWNLOAD_STATES.PARTIAL);
+
+  resolveDownload({ ok: true, state: DOWNLOAD_STATES.COMPLETE, cachedSlices: [0, 1, 2, 3], totalSlices: 4, totalBytes: 4096 });
+  await manager.waitForIdle();
+  assert.equal(manager.getStatus('lib1', 't1').active, false);
+  assert.equal(manager.getStatus('lib1', 't1').state, DOWNLOAD_STATES.COMPLETE);
+  assert.equal(manager.getStatus('lib1', 't1').bytesDone, 4096);
 });
