@@ -15,6 +15,19 @@ Your music, your cloud, your player. **Localify is a self-hosted personal music 
 - **$0/month to run** on free tiers (Cloudflare Workers + D1 + Backblaze B2; Cloudflare R2 optional). See [cost & limits](docs/COST_AND_LIMITS.md) — roughly 1,850 tracks fits the free storage cap.
 - **Agent-friendly** — pair an AI agent or CLI with a scoped, least-privilege token (never your owner key) via [skills/music-library/SKILL.md](skills/music-library/SKILL.md).
 
+## See it
+
+<img src="assets/screenshots/library-desktop.png" alt="Localify library on desktop: playlists, search, and track list" width="100%">
+
+<table>
+<tr>
+<td width="62%"><img src="assets/screenshots/player-desktop.png" alt="Now playing view with artwork, queue, and playback controls"></td>
+<td width="38%"><img src="assets/screenshots/library-mobile.png" alt="Localify library on a phone"></td>
+</tr>
+</table>
+
+_Screenshots show a demo library — your instance shows your music._
+
 ## Make it yours
 
 Localify is a starting point, not a walled product:
