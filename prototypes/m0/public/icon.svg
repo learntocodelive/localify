@@ -1,4 +1,47 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#ea580c"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="32" font-weight="600" fill="#ffffff">L</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="lf-bg" x1="0.14" y1="0" x2="0.86" y2="1">
+      <stop offset="0%" stop-color="#FF6467"/>
+      <stop offset="50%" stop-color="#FA2540"/>
+      <stop offset="100%" stop-color="#CC1248"/>
+    </linearGradient>
+    <radialGradient id="lf-glow-top" cx="0.22" cy="0.06" r="0.78">
+      <stop offset="0%" stop-color="#FF9AA2" stop-opacity="0.46"/>
+      <stop offset="60%" stop-color="#FF9AA2" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="lf-glow-btm" cx="0.88" cy="0.96" r="0.62">
+      <stop offset="0%" stop-color="#720624" stop-opacity="0.42"/>
+      <stop offset="100%" stop-color="#720624" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="lf-rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#fff" stop-opacity="0.34"/>
+      <stop offset="28%" stop-color="#fff" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#000" stop-opacity="0.12"/>
+    </linearGradient>
+    <linearGradient id="lf-glyph" gradientUnits="userSpaceOnUse" x1="120" y1="110" x2="396" y2="398">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#FFF4F5"/>
+    </linearGradient>
+    <filter id="lf-shadow" x="-20%" y="-20%" width="140%" height="150%">
+      <feDropShadow dx="0" dy="9" stdDeviation="11" flood-color="#5B051B" flood-opacity="0.26"/>
+    </filter>
+    <clipPath id="lf-clip">
+      <rect width="512" height="512" rx="116"/>
+    </clipPath>
+    <mask id="lf-orb-hole">
+      <rect width="512" height="512" fill="#fff"/>
+      <circle cx="342.0" cy="313.5" r="20" fill="#000"/>
+    </mask>
+  </defs>
+  <g clip-path="url(#lf-clip)">
+    <rect width="512" height="512" fill="url(#lf-bg)"/>
+    <rect width="512" height="512" fill="url(#lf-glow-top)"/>
+    <rect width="512" height="512" fill="url(#lf-glow-btm)"/>
+    <rect x="1.5" y="1.5" width="509" height="509" rx="114.5" fill="none" stroke="url(#lf-rim)" stroke-width="3"/>
+    <g transform="translate(256 256) scale(1.060) translate(-252 -253.5)" filter="url(#lf-shadow)">
+      <ellipse cx="183.0" cy="349.0" rx="65" ry="48.5" transform="rotate(-17 183.0 349.0)" fill="url(#lf-glyph)"/>
+      <path fill="url(#lf-glyph)" d="M198.0 341L198.0 176.0Q198.0 148.0 225.3 141.9L366.5 110.4Q386.0 106.0 386.0 126.0L386.0 155.7Q386.0 175.7 366.5 180.0L270.1 201.6Q246.7 206.8 246.7 230.8L246.7 341Z"/>
+      <circle cx="342.0" cy="313.5" r="54" fill="url(#lf-glyph)" mask="url(#lf-orb-hole)"/>
+    </g>
+  </g>
 </svg>
