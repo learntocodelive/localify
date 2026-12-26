@@ -32,14 +32,16 @@ const login = `
     <div id="login-health" class="small muted" role="status">Connecting…</div>
   </section>`;
 
+const nav = `
+  <nav aria-label="Main">
+    ${[['library', 'Library', 'library'], ['offline', 'Downloads', 'download'], ['account', 'Account', 'account']]
+      .map(([id, name, glyph]) => `<button type="button" class="nav-tab" data-tab="${id}" aria-controls="tab-${id}"
+        aria-current="${id === 'library' ? 'page' : 'false'}">${icon(glyph)}${name}</button>`).join('')}
+  </nav>`;
+
 const navigation = `
   <aside>
     ${brand}
-    <nav aria-label="Main">
-      ${[['library', 'Library', 'library'], ['offline', 'Downloads', 'download'], ['account', 'Account', 'account']]
-        .map(([id, name, glyph]) => `<button type="button" class="nav-tab" data-tab="${id}" aria-controls="tab-${id}"
-          aria-current="${id === 'library' ? 'page' : 'false'}">${icon(glyph)}${name}</button>`).join('')}
-    </nav>
     <div class="playlists">
       <div class="row between"><h2 class="eyebrow">Playlists</h2>${tool('new-playlist-btn', 'New playlist', 'plus')}</div>
       <div id="playlist-row" aria-label="Playlists" role="group"></div>
@@ -49,31 +51,34 @@ const navigation = `
 export function mount() {
   $('root').innerHTML = `${login}
     <div id="app-view" hidden>
-      ${navigation}
-      <main>
-        <header>
-          ${brand}
-          <label class="input-wrap search">${icon('search')}
-            <input id="search-input" type="search" placeholder="Search songs, artists, albums…" aria-label="Search library" aria-keyshortcuts="/">
-            <kbd>/</kbd>
-          </label>
-          <span id="offline-pill" class="pill warn" hidden>Offline only</span>
-          <button id="sync-pill" title="Sync library" type="button">${icon('sync')}<span id="sync-label" role="status">Sync</span></button>
-        </header>
-        <div id="conflicts-banner" class="banner" hidden>
-          <strong id="conflicts-banner-text"></strong>
-          <button id="open-conflicts-btn" class="btn" type="button">Review edits</button>
-        </div>
-        <div id="queue-banner" class="banner queue-banner" hidden>
-          <div class="queue-banner-row">
-            <span id="queue-banner-text" class="tabular" role="status"></span>
-            <button id="cancel-downloads-btn" class="btn" type="button">Cancel downloads</button>
+      <div id="app-scroll">
+        ${navigation}
+        <main>
+          <header>
+            ${brand}
+            <label class="input-wrap search">${icon('search')}
+              <input id="search-input" type="search" placeholder="Search songs, artists, albums…" aria-label="Search library" aria-keyshortcuts="/">
+              <kbd>/</kbd>
+            </label>
+            <span id="offline-pill" class="pill warn" hidden>Offline only</span>
+            <button id="sync-pill" title="Sync library" type="button">${icon('sync')}<span id="sync-label" role="status">Sync</span></button>
+          </header>
+          <div id="conflicts-banner" class="banner" hidden>
+            <strong id="conflicts-banner-text"></strong>
+            <button id="open-conflicts-btn" class="btn" type="button">Review edits</button>
           </div>
-          <div class="meter" aria-hidden="true"><span id="queue-banner-fill"></span></div>
-        </div>
-        ${library}${settingsViews}
-      </main>
+          <div id="queue-banner" class="banner queue-banner" hidden>
+            <div class="queue-banner-row">
+              <span id="queue-banner-text" class="tabular" role="status"></span>
+              <button id="cancel-downloads-btn" class="btn" type="button">Cancel downloads</button>
+            </div>
+            <div class="meter" aria-hidden="true"><span id="queue-banner-fill"></span></div>
+          </div>
+          ${library}${settingsViews}
+        </main>
+      </div>
       ${playerViews}
+      ${nav}
     </div>
     ${dialogs}
     <div id="toast" role="status" hidden></div>
@@ -109,7 +114,10 @@ export function selectTab(name) {
     btn.setAttribute('aria-current', selected ? 'page' : 'false');
     $('tab-' + btn.dataset.tab).hidden = !selected;
   }
+  const scroller = $('app-scroll');
+  if (scroller) scroller.scrollTop = 0;
   $('app-view').scrollTop = 0;
+  $('app-view').querySelector('main').scrollTop = 0;
   window.scrollTo(0, 0);
 }
 

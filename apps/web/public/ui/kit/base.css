@@ -22,7 +22,7 @@
 }
 * { box-sizing: border-box; min-width: 0; }
 [hidden] { display: none !important; }
-html, #app-view { scroll-padding-block: 20px calc(var(--dock) + var(--bottom) + 24px); }
+html, #app-view, #app-scroll, main { scroll-padding-block: 20px 24px; }
 body {
   background: var(--paper);
   margin: 0;
@@ -31,7 +31,8 @@ body {
   overflow-wrap: anywhere;
   -webkit-font-smoothing: antialiased;
 }
-body:has(dialog[open]), body:has(dialog[open]) #app-view { overflow: hidden; }
+html:has(#app-view:not([hidden])), body:has(#app-view:not([hidden])) { overflow: hidden; overscroll-behavior: none; }
+body:has(dialog[open]), body:has(dialog[open]) :is(#app-view, #app-scroll, main) { overflow: hidden; }
 #root[aria-busy=true] { height: 100dvh; background: center / 54px no-repeat url(/icon.svg); }
 h1, h2, h3, p, pre { margin: 0; }
 h1 { font: 500 clamp(40px, 4vw, 66px)/1.1 var(--display); letter-spacing: -.046em; }

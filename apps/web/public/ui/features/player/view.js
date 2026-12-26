@@ -128,28 +128,65 @@ export function isPlaying(snap) {
   return ['PLAYING', 'PREPARING', 'BUFFERING', 'RESUMING'].includes(snap.state);
 }
 
+function setText(el, value) {
+  if (el.firstChild) {
+    if (el.firstChild.nodeValue !== value) el.firstChild.nodeValue = value;
+  } else if (value) {
+    el.textContent = value;
+  }
+}
+
 let previous;
 let previousTracks;
 let displayedQueue;
+const seekState = {
+  '': { time: -1, duration: -1, elapsed: '', total: '' },
+  'mini-': { time: -1, duration: -1, elapsed: '', total: '' },
+};
+function updateSeek(prefix, currentTime, duration, elapsed, total) {
+  const prev = seekState[prefix];
+  const bar = $(prefix + 'seek-bar');
+  if (prev.duration !== duration) {
+    bar.disabled = !duration;
+    bar.max = duration || 100;
+    setText($(prefix + 'time-total'), total);
+  }
+  if (prev.time !== currentTime || prev.duration !== duration) {
+    bar.value = currentTime || 0;
+    paintRange(bar);
+  }
+  if (prev.elapsed !== elapsed || prev.total !== total) {
+    bar.ariaValueText = elapsed + ' of ' + total;
+    setText($(prefix + 'time-current'), elapsed);
+  }
+  prev.time = currentTime;
+  prev.duration = duration;
+  prev.elapsed = elapsed;
+  prev.total = total;
+}
+
 export function renderPlayer(snap, tracks, seeking, play, moods, getStatus) {
   const track = snap.currentTrack;
   const active = isPlaying(snap);
-  if (!seeking && (!previous || previous.currentTime !== snap.currentTime || previous.duration !== snap.duration)) {
-    const elapsed = fmtTime(snap.currentTime);
-    for (const prefix of ['', 'mini-']) {
-      const bar = $(prefix + 'seek-bar');
-      bar.disabled = !snap.duration;
-      bar.max = snap.duration || 100;
-      bar.value = snap.currentTime || 0;
-      paintRange(bar);
-      bar.ariaValueText = elapsed + ' of ' + fmtTime(snap.duration);
-      $(prefix + 'time-current').textContent = elapsed;
-      $(prefix + 'time-total').textContent = fmtTime(snap.duration);
+  const sheetOpen = Boolean($('player-sheet').open);
+  const timeChanged = !previous || previous.currentTime !== snap.currentTime || previous.duration !== snap.duration;
+  const sheetStale = sheetOpen && (seekState[''].time !== snap.currentTime || seekState[''].duration !== snap.duration);
+  if (!seeking && (timeChanged || sheetStale)) {
+    const duration = snap.duration || 0;
+    const currentTime = snap.currentTime || 0;
+    const elapsed = fmtTime(currentTime);
+    const total = fmtTime(duration);
+    if (!previous || sheetOpen) updateSeek('', currentTime, duration, elapsed, total);
+    if (timeChanged) {
+      updateSeek('mini-', currentTime, duration, elapsed, total);
+      const ratio = duration > 0 ? Math.max(0, Math.min(1, currentTime / duration)) : 0;
+      const fill = $('mini-progress-fill');
+      const transform = `scaleX(${ratio.toFixed(4)})`;
+      if (fill.style.transform !== transform) fill.style.transform = transform;
     }
-    $('mini-progress-fill').style.width = (snap.duration ? 100 * snap.currentTime / snap.duration : 0) + '%';
   }
 
-  if ($('player-sheet').open && (queueTracks !== tracks || displayedQueue?.queue !== snap.queue ||
+  if (sheetOpen && (queueTracks !== tracks || displayedQueue?.queue !== snap.queue ||
       displayedQueue?.currentIndex !== snap.currentIndex)) {
     renderQueue(snap, tracks, play);
     displayedQueue = snap;
