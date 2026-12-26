@@ -722,10 +722,8 @@ export function createSyncEngine({
         await refreshCounts();
         emit();
         return { ok: false, status: err?.status ?? 0, error: lastError, ...snapshot() };
-      } finally {
-        inFlightSync = null;
       }
-    })();
+    })().finally(() => { inFlightSync = null; });
     return inFlightSync;
   }
 
@@ -966,7 +964,7 @@ export function createSyncEngine({
    * - `'use_server'`: discards local draft, keeps server snapshot.
    * - `'keep_mine'`: applies local patch on top of latest server revision & enqueues new mutation.
    */
-  async function resolveConflict(conflictId, resolution) {
+  async function resolveConflict(conflictId, resolution, { syncNow = true } = {}) {
     if (resolution !== 'keep_mine' && resolution !== 'use_server') {
       throw new Error('resolution must be "keep_mine" or "use_server".');
     }
@@ -1023,7 +1021,7 @@ export function createSyncEngine({
     state = conflictCount > 0 ? SYNC_STATES.CONFLICT : SYNC_STATES.OFFLINE;
     emit();
 
-    if (isOnline()) {
+    if (syncNow && isOnline()) {
       await sync();
     }
     return { ok: true, resolution: 'keep_mine', mutationId };

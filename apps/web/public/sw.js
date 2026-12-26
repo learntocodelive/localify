@@ -14,7 +14,7 @@ import {
   createSliceEngine,
 } from './vendor/media-cache/index.js';
 
-const SHELL_CACHE_NAME = 'localify-shell-v12';
+const SHELL_CACHE_NAME = 'localify-shell-v14';
 
 const SHELL_ASSETS = [
   '/',
@@ -23,6 +23,7 @@ const SHELL_ASSETS = [
   '/platform/viewport.js',
   '/ui/kit/base.css',
   '/ui/kit/coast.svg',
+  '/ui/kit/coast-cover.jpg',
   '/ui/kit/controls.js',
   '/ui/kit/index.js',
   '/ui/components/dialogs.js',
@@ -72,7 +73,7 @@ function broadcast(payload) {
 function pushEvent(evt) {
   eventBuffer.push(evt);
   if (eventBuffer.length > MAX_EVENTS) eventBuffer.shift();
-  broadcast({ type: 'LOCALIFY_SW_EVENT', event: evt });
+  if (evt.type === 'slice-cached') broadcast({ type: 'LOCALIFY_SW_EVENT', event: evt });
 }
 
 const engine = createSliceEngine({
@@ -108,7 +109,8 @@ self.addEventListener('activate', (event) => {
   );
 });
 
-async function handleArtworkRequest(request) {
+async function handleArtworkRequest(event) {
+  const { request } = event;
   const cache = await caches.open(ARTWORK_CACHE_NAME);
   const cached = await cache.match(request);
   if (cached) return cached;
@@ -116,7 +118,7 @@ async function handleArtworkRequest(request) {
   try {
     const network = await fetch(request, { credentials: 'same-origin' });
     if (network.ok && network.status === 200) {
-      await cache.put(request, network.clone());
+      event.waitUntil(cache.put(request, network.clone()).catch(() => {}));
     }
     return network;
   } catch {
@@ -124,19 +126,19 @@ async function handleArtworkRequest(request) {
   }
 }
 
-async function handleShellRequest(request) {
-  const url = new URL(request.url);
-  const cacheKey = url.pathname === '/' ? '/' : request;
+async function handleShellRequest(request, pathname) {
+  // The installed version is complete. A new worker replaces it atomically.
+  // Keep pairing codes and other launch parameters out of Cache Storage.
+  const cached = await caches.match(pathname, { cacheName: SHELL_CACHE_NAME }).catch(() => null);
+  if (cached) return cached;
   try {
     const network = await fetch(request);
-    if (network.ok && network.status === 200) {
-      const cache = await caches.open(SHELL_CACHE_NAME);
-      cache.put(cacheKey, network.clone()).catch(() => {});
+    if (network.status === 200) {
+      await caches.open(SHELL_CACHE_NAME).then(cache => cache.put(pathname, network.clone())).catch(() => {});
     }
     return network;
   } catch {
-    const cached = await caches.match(cacheKey, { cacheName: SHELL_CACHE_NAME });
-    return cached || new Response('Offline', { status: 503 });
+    return new Response('Offline', { status: 503 });
   }
 }
 
@@ -156,13 +158,13 @@ self.addEventListener('fetch', (event) => {
 
   // Private cover art -> separate persistent artwork cache
   if (url.pathname.startsWith(ARTWORK_PREFIX) && method === 'GET') {
-    event.respondWith(handleArtworkRequest(request));
+    event.respondWith(handleArtworkRequest(event));
     return;
   }
 
-  // App shell (network-first with offline cache fallback; never caches /api/v1/*)
+  // App shell (versioned precache first; never caches /api/v1/*)
   if (SHELL_ASSETS.includes(url.pathname) && method === 'GET') {
-    event.respondWith(handleShellRequest(request));
+    event.respondWith(handleShellRequest(request, url.pathname));
   }
 });
 

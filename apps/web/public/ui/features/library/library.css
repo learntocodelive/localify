@@ -37,7 +37,6 @@ kbd { padding: 0 7px; border-radius: 5px; font-size: 13px; line-height: 20px; bo
 #sync-pill { flex: none; padding-inline: 12px; color: var(--muted); border-radius: 24px; }
 #sync-pill .icon { width: 17px; }
 #sync-pill:has(.accent) .icon { animation: spin 1.6s linear infinite; }
-main > section { animation: enter var(--ease); }
 #tab-offline, #tab-account { display: grid; gap: 18px; max-width: 1000px; }
 #tab-offline h1, #tab-account h1 { margin-block: 12px; }
 .landscape {
@@ -85,7 +84,7 @@ main > section { animation: enter var(--ease); }
 .cover img { width: 100%; height: 100%; }
 .overlay { position: absolute; inset: 0; display: grid; place-items: center; color: #fff; background: #18251d66; opacity: 0; transition: opacity var(--ease); }
 .track-progress { position: absolute; left: 0; bottom: 0; height: 3px; background: #f78847; }
-.track-row-progress { position: absolute; left: 0; bottom: 0; height: 2px; background: var(--accent); transition: width 120ms linear; pointer-events: none; }
+.track-row-progress { position: absolute; left: 0; bottom: 0; height: 2px; background: var(--accent); transition: width 80ms linear; pointer-events: none; }
 .track-row[data-dl-state=PARTIAL] .track-row-progress { background: var(--pine); opacity: .65; }
 .track-download-meta { font-size: .77rem; color: var(--muted); margin-top: 2px; }
 .track-row[data-dl-state=busy] .track-download-meta { color: var(--accent); }

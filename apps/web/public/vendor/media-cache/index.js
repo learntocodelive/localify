@@ -335,19 +335,7 @@ export function createSliceEngine({
     );
   }
 
-  async function getCachedSliceIndexes(libraryId, mediaId) {
-    const cache = await openCache();
-    const meta = await readMeta(cache, libraryId, mediaId);
-    const prefix = `/${encodeURIComponent(libraryId)}/${encodeURIComponent(mediaId)}/part-`;
-    const keys = await cache.keys();
-    const indexes = [];
-    for (const req of keys) {
-      const url = new URL(req.url, 'https://local.invalid');
-      if (url.pathname.startsWith(prefix)) {
-        const idx = Number.parseInt(url.pathname.slice(prefix.length), 10);
-        if (Number.isInteger(idx) && idx >= 0) indexes.push(idx);
-      }
-    }
+  function describeSlices(libraryId, mediaId, meta, indexes) {
     indexes.sort((a, b) => a - b);
     const effectiveSliceSize = meta?.sliceSize || sliceSize;
     const totalSlices = meta ? getSliceCount(meta.totalBytes, effectiveSliceSize) : null;
@@ -377,26 +365,51 @@ export function createSliceEngine({
     };
   }
 
-  /**
-   * Lists cached status for all media IDs present in Cache Storage for a library.
-   */
+  // Enumerate once per inventory, irrespective of the number of songs.
+  async function groupSliceKeys(cache, libraryId) {
+    const prefix = `/${encodeURIComponent(libraryId)}/`;
+    const groups = new Map();
+    for (const req of await cache.keys()) {
+      const path = new URL(req.url, 'https://local.invalid').pathname;
+      if (!path.startsWith(prefix)) continue;
+      const match = /^([^/]+)\/(?:meta\.json|part-(\d+))$/.exec(path.slice(prefix.length));
+      if (!match) continue;
+      const mediaId = decodeURIComponent(match[1]);
+      if (!groups.has(mediaId)) groups.set(mediaId, []);
+      if (match[2] !== undefined) groups.get(mediaId).push(Number(match[2]));
+    }
+    return groups;
+  }
+
+  async function trackStatus(cache, libraryId, mediaId, meta) {
+    const count = meta && getSliceCount(meta.totalBytes, meta.sliceSize || sliceSize);
+    // Probe only this song's keys, without reading their audio bodies. Bound
+    // fan-out for unusually large files and retain orphan-slice reporting.
+    if (!count || count > 64) {
+      const groups = await groupSliceKeys(cache, libraryId);
+      return describeSlices(libraryId, mediaId, meta, groups.get(mediaId) || []);
+    }
+    const hits = await Promise.all(Array.from({ length: count }, async (_, i) =>
+      (await cache.match(sliceCacheKey(libraryId, mediaId, i))) ? i : null));
+    return describeSlices(libraryId, mediaId, meta, hits.filter(i => i !== null));
+  }
+
+  async function getCachedSliceIndexes(libraryId, mediaId) {
+    const cache = await openCache();
+    return trackStatus(cache, libraryId, mediaId, await readMeta(cache, libraryId, mediaId));
+  }
+
   async function listCachedMedia(libraryId) {
     const cache = await openCache();
-    const libPrefix = `/${encodeURIComponent(libraryId)}/`;
-    const keys = await cache.keys();
-    const mediaIds = new Set();
-    for (const req of keys) {
-      const p = new URL(req.url, 'https://local.invalid').pathname;
-      if (!p.startsWith(libPrefix)) continue;
-      const rest = p.slice(libPrefix.length);
-      const slash = rest.indexOf('/');
-      if (slash > 0) {
-        mediaIds.add(decodeURIComponent(rest.slice(0, slash)));
-      }
-    }
+    const groups = await groupSliceKeys(cache, libraryId);
+    const entries = [...groups];
     const out = {};
-    for (const mediaId of mediaIds) {
-      out[mediaId] = await getCachedSliceIndexes(libraryId, mediaId);
+    // Bound outstanding Cache Storage reads even with thousands of songs.
+    for (let i = 0; i < entries.length; i += 12) {
+      await Promise.all(entries.slice(i, i + 12).map(async ([mediaId, indexes]) => {
+        const meta = await readMeta(cache, libraryId, mediaId);
+        out[mediaId] = describeSlices(libraryId, mediaId, meta, indexes);
+      }));
     }
     return out;
   }
@@ -561,8 +574,6 @@ export function createSliceEngine({
         }
       }
 
-      const info = await getCachedSliceIndexes(libraryId, mediaId);
-      ms.cachedSliceCount = info.cachedSlices.length;
       emit('slice-cached', { mediaId, sliceIndex, bytes: sliceBytes.byteLength, status: upstreamRes.status });
       return sliceBytes;
     })();
@@ -1264,7 +1275,9 @@ export function createSliceEngine({
       onProgress(payload);
     }
 
-    let baseCached = await getCachedSliceIndexes(libraryId, mediaId);
+    let baseCached = meta
+      ? await trackStatus(cache, libraryId, mediaId, meta)
+      : describeSlices(libraryId, mediaId, null, []);
 
     const makeChunkReporter = (cachedSliceCount, cachedBytesBefore, knownTotal, sliceCount) => (received, detectedTotal, isFullResponse) => {
       const effectiveTotal = knownTotal ?? detectedTotal ?? null;
@@ -1282,7 +1295,7 @@ export function createSliceEngine({
     };
 
     // Ensure metadata + slice 0 exist first
-    if (!meta || !(await cache.match(sliceCacheKey(libraryId, mediaId, 0)))) {
+    if (!meta || !baseCached.cachedSlices.includes(0)) {
       await loadSlice({
         cache,
         libraryId,
@@ -1302,13 +1315,13 @@ export function createSliceEngine({
           : undefined,
       });
       meta = await readMeta(cache, libraryId, mediaId);
+      if (meta) baseCached = await trackStatus(cache, libraryId, mediaId, meta);
     }
 
     if (!meta) return { ok: false, error: 'missing-meta', mediaId, state: DOWNLOAD_STATES.FAILED };
 
     const totalSlices = getSliceCount(meta.totalBytes, activeSliceSize);
     const limit = Math.min(totalSlices, maxSlices);
-    baseCached = await getCachedSliceIndexes(libraryId, mediaId);
     emitProgress(
       {
         mediaId,
@@ -1321,7 +1334,9 @@ export function createSliceEngine({
       { force: true },
     );
 
+    if (baseCached.state === DOWNLOAD_STATES.COMPLETE || limit <= 1) return { ok: true, ...baseCached };
     const cachedSet = new Set(baseCached.cachedSlices);
+    let bytesDone = baseCached.bytesDone;
     for (let i = 1; i < limit; i += 1) {
       if (offlineOnly || signal?.aborted) {
         const current = await getCachedSliceIndexes(libraryId, mediaId);
@@ -1333,7 +1348,6 @@ export function createSliceEngine({
         };
       }
       if (cachedSet.has(i)) continue;
-      const beforeSlice = await getCachedSliceIndexes(libraryId, mediaId);
       await loadSlice({
         cache,
         libraryId,
@@ -1344,19 +1358,19 @@ export function createSliceEngine({
         knownSliceSize: activeSliceSize,
         signal,
         onChunk: onProgress
-          ? makeChunkReporter(beforeSlice.cachedSlices.length, beforeSlice.bytesDone, meta.totalBytes, totalSlices)
+          ? makeChunkReporter(cachedSet.size, bytesDone, meta.totalBytes, totalSlices)
           : undefined,
       });
       cachedSet.add(i);
-      const current = await getCachedSliceIndexes(libraryId, mediaId);
+      bytesDone += getSliceBounds(i, meta.totalBytes, activeSliceSize).length;
       emitProgress(
         {
           mediaId,
-          cachedSlices: current.cachedSlices.length,
+          cachedSlices: cachedSet.size,
           totalSlices,
           totalBytes: meta.totalBytes,
-          bytesDone: current.bytesDone,
-          state: current.state,
+          bytesDone,
+          state: cachedSet.size === totalSlices ? DOWNLOAD_STATES.COMPLETE : DOWNLOAD_STATES.PARTIAL,
         },
         { force: true },
       );

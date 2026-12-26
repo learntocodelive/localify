@@ -34,6 +34,7 @@ import { bindSleepPresets, isPlaying, paintRange, renderPlayer as drawPlayer, re
 
 mount();
 
+const SESSION_EXPIRY_KEY = 'localify.session.expiry';
 const SETTINGS_KEY = 'localify.settings.v1';
 const CACHE_KEY_PREFIX = 'localify.library.cache.v1';
 
@@ -47,7 +48,7 @@ let playlistItems = [];
 let activePlaylistId = null;
 let searchQuery = '';
 let swReg = null;
-let swActive = false;
+let swActive = Boolean(navigator.serviceWorker?.controller);
 let activeBlobHandle = null;
 let loadGeneration = 0;
 let isSeeking = false;
@@ -190,6 +191,7 @@ function revokeActiveBlob() {
 async function api(path, opts = {}) {
   const headers = new Headers(opts.headers || {});
   const method = (opts.method || 'GET').toUpperCase();
+  if (method !== 'GET' && method !== 'HEAD' && !csrfToken && sessionRequest) await sessionRequest;
   if (opts.body !== undefined) {
     headers.set('content-type', 'application/json');
   }
@@ -209,6 +211,35 @@ async function api(path, opts = {}) {
   } catch (err) {
     return { ok: false, status: 0, data: { error: { message: err?.message || 'Network unavailable' } } };
   }
+}
+
+// /auth/session rotates CSRF. Share the request between boot, sync and uploads.
+let sessionRequest;
+function checkSession() {
+  sessionRequest ??= api('/auth/session').then(sess => {
+    if (sess.ok) {
+      csrfToken = sess.data.csrfToken;
+      sessionInfo = sess.data.session;
+      try { localStorage.setItem(SESSION_EXPIRY_KEY, String(sessionInfo.expiresAt)); } catch {}
+    }
+    return sess;
+  }).finally(() => { sessionRequest = null; });
+  return sessionRequest;
+}
+
+function canOpenReplica() {
+  if (navigator.onLine === false) return true;
+  try { return Number(localStorage.getItem(SESSION_EXPIRY_KEY)) > Date.now(); } catch { return false; }
+}
+
+function requireLogin() {
+  try { localStorage.removeItem(SESSION_EXPIRY_KEY); } catch {}
+  csrfToken = null;
+  sessionInfo = null;
+  if (isPlaying(player.getState())) player.pause();
+  mediaSession.detach();
+  showView(false);
+  loadHealth();
 }
 
 // ── Service Worker Messaging ──────────────────────────────────────────────────
@@ -232,10 +263,7 @@ async function registerServiceWorker() {
     return;
   }
   try {
-    swReg = await navigator.serviceWorker.register('/sw.js', { type: 'module', scope: '/' });
-    swActive = Boolean(navigator.serviceWorker.controller || swReg.active);
-    setSwBadge(navigator.serviceWorker.controller ? 'SW: active' : 'SW: ready', navigator.serviceWorker.controller ? 'ok' : 'accent');
-
+    if (swActive) sendSwMessage({ type: 'SET_OFFLINE_ONLY', value: settings.offlineOnly }).catch(() => {});
     navigator.serviceWorker.addEventListener('controllerchange', () => {
       swActive = true;
       setSwBadge('SW: active', 'ok');
@@ -260,13 +288,14 @@ async function registerServiceWorker() {
           totalBytes: p.totalBytes,
         });
       } else if (msg.type === 'LOCALIFY_SW_EVENT' && msg.event?.type === 'slice-cached' && msg.event.mediaId) {
-        refreshTrackCacheStatus(msg.event.mediaId).catch(() => {});
+        const st = getStatus(msg.event.mediaId);
+        if (!st.active && !st.queued) refreshTrackCacheStatus(msg.event.mediaId).catch(() => {});
       }
     });
 
-    if (navigator.serviceWorker.controller) {
-      await sendSwMessage({ type: 'SET_OFFLINE_ONLY', value: settings.offlineOnly });
-    }
+    swReg = await navigator.serviceWorker.register('/sw.js', { type: 'module', scope: '/' });
+    swActive = Boolean(navigator.serviceWorker.controller || swReg.active);
+    setSwBadge(navigator.serviceWorker.controller ? 'SW: active' : 'SW: ready', navigator.serviceWorker.controller ? 'ok' : 'accent');
   } catch (err) {
     setSwBadge('SW: error', 'err');
     console.warn('SW registration failed:', err);
@@ -275,7 +304,8 @@ async function registerServiceWorker() {
 
 // ── Download Manager ──────────────────────────────────────────────────────────
 const changedMedia = new Set();
-const downloadBatch = new Set();
+const downloadBatch = new Map();
+let storageTimer;
 const getStatus = id => downloadManager.getStatus(libraryId, id);
 const trackDownloadItem = track => {
   const bytes = Number(track.media_bytes);
@@ -324,8 +354,9 @@ const downloadManager = createDownloadManager({
     const res = await sendSwMessage({ type: 'GET_TRACK_STATUS', libraryId: libId, mediaId });
     return res.ok ? res.status : null;
   },
-  onProgress: ({ mediaId, active, queued }) => {
-    if (active || queued) downloadBatch.add(mediaId);
+  onProgress: entry => {
+    const { mediaId, active, queued } = entry;
+    if (active || queued || downloadBatch.has(mediaId)) downloadBatch.set(mediaId, entry);
     changedMedia.add(mediaId);
     downloadFrame ??= requestAnimationFrame(() => {
       downloadFrame = null;
@@ -333,7 +364,12 @@ const downloadManager = createDownloadManager({
       changedMedia.clear();
       renderQueueBanner();
       renderSheetCacheBadge();
-      if (!$('tab-offline').hidden) updateStorageSummary();
+      if (!$('tab-offline').hidden && !storageTimer) {
+        storageTimer = setTimeout(() => {
+          storageTimer = null;
+          if (!$('tab-offline').hidden) updateStorageSummary();
+        }, 250);
+      }
     });
   },
 });
@@ -348,17 +384,20 @@ async function refreshTrackCacheStatus(mediaId) {
 
 async function refreshAllCacheStatuses() {
   if (!swActive && !navigator.serviceWorker?.controller) return;
+  const requestedLibrary = libraryId;
   const res = await sendSwMessage({ type: 'LIST_CACHED_MEDIA', libraryId });
-  if (!res.ok || !res.items) return;
+  if (libraryId !== requestedLibrary || !res.ok || !res.items) return;
   const seen = new Set();
   for (const [mediaId, status] of Object.entries(res.items)) {
     seen.add(mediaId);
-    if (!getStatus(mediaId).active && !getStatus(mediaId).queued) downloadManager.setStatus(libraryId, mediaId, status);
+    const cur = getStatus(mediaId);
+    if (!cur.active && !cur.queued && (cur.state !== status.state || cur.bytesDone !== status.bytesDone ||
+        cur.totalBytes !== status.totalBytes)) downloadManager.setStatus(libraryId, mediaId, status);
   }
   for (const t of tracks) {
     if (!seen.has(t.media_id)) {
       const cur = downloadManager.getStatus(libraryId, t.media_id);
-      if (cur.state !== DOWNLOAD_STATES.FAILED && !cur.active && !cur.queued) {
+      if ((cur.state === DOWNLOAD_STATES.COMPLETE || cur.state === DOWNLOAD_STATES.PARTIAL) && !cur.active && !cur.queued) {
         downloadManager.setStatus(libraryId, t.media_id, { state: DOWNLOAD_STATES.ABSENT, cachedSlices: 0 });
       }
     }
@@ -492,9 +531,12 @@ const player = createPlayerEngine({
 
 const mediaSession = createMediaSessionController({
   player,
-  resolveArtworkUrl: artworkUrl,
+  // iOS Now Playing mishandles landscape SVG artwork (rendering it tiny inside a white card).
+  resolveArtworkUrl: (track) => {
+    const url = artworkUrl(track);
+    return url.endsWith('.svg') ? '/ui/kit/coast-cover.jpg' : url;
+  },
 });
-mediaSession.attach();
 
 // Wire HTML5 <audio> events -> player state machine
 audio.addEventListener('timeupdate', () => {
@@ -545,16 +587,29 @@ document.addEventListener('visibilitychange', () => {
 });
 
 // ── Rendering ─────────────────────────────────────────────────────────────────
-async function hydrateFromReplica() {
-  await syncEngine.init();
-  const snap = syncEngine.getState();
-  if (snap.libraryId) libraryId = snap.libraryId;
-  tracks = await syncEngine.getTracks();
-  playlists = await syncEngine.getPlaylists();
-  playlistItems = await syncEngine.getPlaylistItems();
-  currentConflicts = await syncEngine.getConflicts();
+let collectionRows;
+let tracksById;
+const searchText = new WeakMap();
+
+async function hydrateFromReplica({ init = false, playlistsOnly = false } = {}) {
+  const [nextTracks, nextPlaylists, nextItems, conflicts] = await Promise.all([
+    !playlistsOnly && syncEngine.getTracks(),
+    syncEngine.getPlaylists(),
+    syncEngine.getPlaylistItems(),
+    syncEngine.getConflicts(),
+    init && syncEngine.init(),
+  ]);
+  if (init) libraryId = syncEngine.getState().libraryId || libraryId;
+  playlists = nextPlaylists;
+  playlistItems = nextItems;
+  currentConflicts = conflicts;
+  collectionRows = null;
+  if (!playlistsOnly) {
+    tracks = nextTracks;
+    tracksById = null;
+    player.setTracks(tracks);
+  }
   if (!playlists.some(p => p.id === activePlaylistId)) activePlaylistId = null;
-  player.setTracks(tracks);
   renderSyncStatus(syncEngine.getState());
   renderPlaylists();
   renderTracks();
@@ -566,28 +621,27 @@ async function hydrateFromReplica() {
 async function triggerSync({ manual = false } = {}) {
   // If we booted offline from the IndexedDB replica, re-hydrate CSRF token on reconnect before mutating
   if (!csrfToken && navigator.onLine !== false) {
-    const sess = await api('/auth/session');
-    if (sess.ok) {
-      csrfToken = sess.data.csrfToken;
-      libraryId = sess.data.libraryId || libraryId;
-      sessionInfo = sess.data.session;
-    } else if (sess.status === 401) {
-      csrfToken = null;
-      showView(false);
-      return { ok: false, status: 401 };
+    const sess = await checkSession();
+    if (!sess.ok) {
+      if (sess.status === 401) requireLogin();
+      else if (manual) showToast('Could not connect. Changes are saved locally.');
+      return sess;
     }
+    libraryId = sess.data.libraryId || libraryId;
   }
 
+  const before = syncEngine.getState();
   const res = await syncEngine.sync();
-  await hydrateFromReplica();
-  await refreshAllCacheStatuses();
-  renderPlayer(player.getState());
-
-  if (!res.ok && res.status === 401) {
-    csrfToken = null;
-    showView(false);
+  if (res.status === 401) {
+    requireLogin();
     return res;
   }
+  // A no-op pull should leave the DOM, scroll position and local indexes intact.
+  const changed = res.cursor !== before.cursor || res.conflictCount !== before.conflictCount ||
+    res.pull1?.reset || res.pull2?.reset || res.pull1?.pulled || res.pull2?.pulled ||
+    res.push?.applied || res.push?.gone || res.push?.conflicted;
+  if (changed || (!res.ok && !res.offline) || manual) await hydrateFromReplica();
+  if (manual || res.pull1?.reset || res.pull2?.reset) refreshAllCacheStatuses().catch(() => {});
   if (manual) {
     if (res.offline) showToast('Offline — changes queued locally.');
     else if (!res.ok) showToast(res.error || 'Sync failed.');
@@ -598,33 +652,39 @@ async function triggerSync({ manual = false } = {}) {
 }
 
 function getVisibleRows() {
-  let rows;
-  if (activePlaylistId) {
-    const byId = new Map(tracks.map((t) => [t.id, t]));
-    rows = playlistItems
-      .filter((pi) => pi.playlist_id === activePlaylistId)
-      .sort((a, b) => (Number(a.sort_key) || 0) - (Number(b.sort_key) || 0) || String(a.id).localeCompare(String(b.id)))
-      .map((item) => {
-        const track = byId.get(item.track_id);
-        return track ? { track, item } : null;
-      })
-      .filter(Boolean);
-  } else {
-    rows = tracks.map((track) => ({ track, item: null }));
+  if (!collectionRows) {
+    if (activePlaylistId) {
+      tracksById ??= new Map(tracks.map(t => [t.id, t]));
+      // The replica already returns items in sort-key and ID order.
+      collectionRows = [];
+      for (const item of playlistItems) {
+        if (item.playlist_id !== activePlaylistId) continue;
+        const track = tracksById.get(item.track_id);
+        if (track) collectionRows.push({ track, item });
+      }
+    } else {
+      collectionRows = tracks.map(track => ({ track, item: null }));
+    }
   }
-
   const q = searchQuery.trim().toLowerCase();
-  if (!q) return rows;
-  return rows.filter(({ track: t }) => {
-    const moods = parseMoodList(t).join(' ');
-    const hay = [t.title, t.artist, t.album, t.genre, moods].filter(Boolean).join(' ').toLowerCase();
-    return hay.includes(q);
+  if (!q) return collectionRows;
+  return collectionRows.filter(({ track }) => {
+    let text = searchText.get(track);
+    if (text === undefined) {
+      text = [track.title, track.artist, track.album, track.genre, parseMoodList(track).join(' ')]
+        .filter(Boolean).join(' ').toLowerCase();
+      searchText.set(track, text);
+    }
+    return text.includes(q);
   });
 }
 
 function selectPlaylist(pl) {
-  activePlaylistId = pl?.id ?? null;
   switchTab('library');
+  const next = pl?.id ?? null;
+  if (activePlaylistId === next && !searchQuery) return;
+  if (activePlaylistId !== next) collectionRows = null;
+  activePlaylistId = next;
   searchQuery = $('search-input').value = '';
   renderPlaylists();
   renderTracks();
@@ -691,7 +751,7 @@ function trackActions(index) {
       await syncEngine.removePlaylistItem(item.id);
       showToast('Removed from playlist.');
     }
-    await hydrateFromReplica();
+    await hydrateFromReplica({ playlistsOnly: true });
     if (navigator.onLine !== false) triggerSync().catch(() => {});
   }
   if (item) {
@@ -734,7 +794,7 @@ function openAddToPlaylistModal(track) {
   addToPlaylistTrackId = track.id;
   showPlaylistChoices(track, playlists, playlistItems, async pl => {
     await syncEngine.addTrackToPlaylist(pl.id, track.id);
-    await hydrateFromReplica();
+    await hydrateFromReplica({ playlistsOnly: true });
     closeAddToPlaylistModal();
     showToast(`Added to “${pl.name}”.`);
     if (navigator.onLine !== false) triggerSync().catch(() => {});
@@ -820,8 +880,9 @@ async function selectUploadFile(file) {
 
 function renderConflictsModal() {
   renderConflicts(currentConflicts, async (id, choice) => {
-    await syncEngine.resolveConflict(id, choice);
+    await syncEngine.resolveConflict(id, choice, { syncNow: false });
     await hydrateFromReplica();
+    if (choice === 'keep_mine' && navigator.onLine !== false) triggerSync().catch(() => {});
     showToast(choice === 'keep_mine' ? 'Applied your version.' : 'Kept server version.');
   });
 }
@@ -842,24 +903,17 @@ function getQueueProgress() {
     downloadBatch.clear();
     return { ...info, totalTracks: 0, completedTracks: 0, bytesDone: 0, totalBytes: 0, remainingBytes: 0, hasBytes: false, pct: 0 };
   }
-  const trackBytesByMedia = new Map();
-  for (const t of tracks) {
-    const b = Number(t.media_bytes);
-    if (t.media_id && Number.isFinite(b) && b > 0) trackBytesByMedia.set(t.media_id, b);
-  }
-  const statuses = downloadManager.getAllStatuses();
   const included = [];
   let completedTracks = 0;
   let bytesDone = 0;
   let totalBytes = 0;
   let hasAllBytes = true;
-  for (const mediaId of downloadBatch) {
-    const st = statuses[`${libraryId}:${mediaId}`] || getStatus(mediaId);
+  for (const st of downloadBatch.values()) {
     if (!st.active && !st.queued && st.state !== DOWNLOAD_STATES.COMPLETE) continue;
     included.push(st);
     const trackTotal = Number.isFinite(st.totalBytes) && st.totalBytes > 0
       ? st.totalBytes
-      : (trackBytesByMedia.get(mediaId) || 0);
+      : 0;
     if (st.state === DOWNLOAD_STATES.COMPLETE) {
       completedTracks += 1;
       if (trackTotal > 0) {
@@ -907,8 +961,13 @@ function renderPlayer(snap) {
 
 // ── Offline, Storage & Account Views ──────────────────────────────────────────
 async function updateStorageSummary() {
-  const complete = tracks.filter((t) => downloadManager.getStatus(libraryId, t.media_id).state === DOWNLOAD_STATES.COMPLETE).length;
-  const partial = tracks.filter((t) => downloadManager.getStatus(libraryId, t.media_id).state === DOWNLOAD_STATES.PARTIAL).length;
+  let complete = 0;
+  let partial = 0;
+  for (const track of tracks) {
+    const state = getStatus(track.media_id).state;
+    if (state === DOWNLOAD_STATES.COMPLETE) complete++;
+    else if (state === DOWNLOAD_STATES.PARTIAL) partial++;
+  }
   renderDownloadSummary(complete, partial, tracks.length);
   if (navigator.storage?.estimate) {
     try {
@@ -991,6 +1050,7 @@ async function loadAccount() {
 async function performClientLogoutCleanup(clearCaches) {
   player.stop();
   player.clearPersisted();
+  try { localStorage.removeItem(SESSION_EXPIRY_KEY); } catch {}
   clearCachedLibrarySnapshot();
   await syncEngine.clearAll().catch(() => {});
   tracks = [];
@@ -1018,47 +1078,52 @@ async function performClientLogoutCleanup(clearCaches) {
 }
 
 async function bootstrapSession() {
-  await hydrateFromReplica();
+  const allowEarlyOpen = canOpenReplica();
+  const session = checkSession();
+  await hydrateFromReplica({ init: true });
   const hasReplica = tracks.length > 0 || playlists.length > 0 || syncEngine.getState().cursor !== null;
+  const opened = hasReplica && allowEarlyOpen;
+  function openLibrary() {
+    mediaSession.attach();
+    player.restore();
+    showView(true);
+    if (hasReplica) refreshAllCacheStatuses().catch(() => {});
+  }
+  if (opened) {
+    openLibrary();
+    if (navigator.onLine !== false) renderSyncStatus({ ...syncEngine.getState(), state: SYNC_STATES.SYNCING });
+  }
 
-  const sess = await api('/auth/session');
+  const sess = await session;
   if (!sess.ok) {
-    // Allow staying in offline view whenever we have a synced IndexedDB replica and are offline
-    if (sess.status === 0 && (hasReplica || readCachedLibrarySnapshot())) {
-      if (!hasReplica) {
-        const cached = readCachedLibrarySnapshot();
-        if (cached) {
-          libraryId = cached.libraryId || libraryId;
-          tracks = cached.tracks || [];
-          playlists = cached.playlists || [];
-          playlistItems = cached.playlistItems || [];
-        }
+    const cached = !hasReplica && sess.status === 0 && readCachedLibrarySnapshot();
+    if (sess.status === 0 && (hasReplica || cached)) {
+      if (cached) {
+        libraryId = cached.libraryId || libraryId;
+        tracks = cached.tracks || [];
+        playlists = cached.playlists || [];
+        playlistItems = cached.playlistItems || [];
+        collectionRows = tracksById = null;
+        player.setTracks(tracks);
+        renderPlaylists();
+        renderTracks();
       }
-      showView(true);
-      player.setTracks(tracks);
-      player.restore();
+      if (!opened) openLibrary();
       renderSyncStatus({ ...syncEngine.getState(), state: SYNC_STATES.OFFLINE, online: false });
-      renderPlaylists();
-      renderTracks();
-      await refreshAllCacheStatuses();
       return;
     }
-    csrfToken = null;
-    sessionInfo = null;
-    showView(false);
+    requireLogin();
     if (pendingPairCode) {
       status('login-msg', 'Sign in to review your pending agent pairing request.');
     }
     return;
   }
-  csrfToken = sess.data.csrfToken;
   libraryId = sess.data.libraryId || libraryId || 'default';
-  sessionInfo = sess.data.session;
-  showView(true);
-  player.restore();
-  renderPlayer(player.getState());
-  await triggerSync();
-  if (!$('tab-account').hidden) loadAccount().catch(() => {});
+  // Do not restore twice. The user may already have started playback.
+  if (!opened) openLibrary();
+  const synced = await triggerSync();
+  if (synced.status === 401) return;
+  if (!$('tab-account').hidden) renderSession(sessionInfo, libraryId);
 
   if (pendingPairCode) {
     const code = pendingPairCode;
@@ -1087,6 +1152,7 @@ function switchTab(tabName) {
     updateStorageSummary();
     refreshSwStats();
   } else if (tabName === 'account') {
+    loadHealth();
     loadAccount();
   }
 }
@@ -1158,7 +1224,7 @@ $('delete-playlist-btn').addEventListener('click', async () => {
   if (!await confirmAction('Delete playlist', `Remove “${pl.name}”? Your tracks will stay in your library.`)) return;
   await syncEngine.deletePlaylist(pl.id);
   activePlaylistId = null;
-  await hydrateFromReplica();
+  await hydrateFromReplica({ playlistsOnly: true });
   showToast(`Deleted playlist "${pl.name}".`);
   if (navigator.onLine !== false) triggerSync().catch(() => {});
 });
@@ -1200,7 +1266,7 @@ $('playlist-form').addEventListener('submit', async (e) => {
       showToast(`Created playlist "${name}".`);
     }
     closePlaylistModal();
-    await hydrateFromReplica();
+    await hydrateFromReplica({ playlistsOnly: true });
     if (navigator.onLine !== false) triggerSync().catch(() => {});
   } catch (err) {
     status('playlist-form-msg', err?.message || 'Failed to save playlist.', 'err');
@@ -1244,9 +1310,13 @@ $('track-form').addEventListener('submit', async (e) => {
   };
 
   try {
-    await syncEngine.patchTrack(editingTrackId, patch);
+    const { track } = await syncEngine.patchTrack(editingTrackId, patch);
     closeTrackModal();
-    await hydrateFromReplica();
+    // Show the committed local edit immediately, including in filtered lists.
+    tracks = tracks.map(t => t.id === track.id ? track : t);
+    tracksById = collectionRows = null;
+    player.setTracks(tracks);
+    renderTracks();
     showToast(`Saved "${title}".`);
     if (navigator.onLine !== false) triggerSync().catch(() => {});
   } catch (err) {
@@ -1258,9 +1328,15 @@ $('track-delete-btn').addEventListener('click', async () => {
   if (!editingTrackId) return;
   const track = tracks.find((t) => t.id === editingTrackId);
   if (!await confirmAction('Delete track', `“${track?.title}” will be removed from your library and playlists.`)) return;
-  await syncEngine.deleteTrack(editingTrackId);
+  const id = editingTrackId;
+  await syncEngine.deleteTrack(id);
   closeTrackModal();
-  await hydrateFromReplica();
+  tracks = tracks.filter(t => t.id !== id);
+  playlistItems = playlistItems.filter(item => item.track_id !== id);
+  tracksById = collectionRows = null;
+  player.setTracks(tracks);
+  renderPlaylists();
+  renderTracks();
   showToast(`Deleted "${track?.title || 'track'}".`);
   if (navigator.onLine !== false) triggerSync().catch(() => {});
 });
@@ -1321,15 +1397,13 @@ $('upload-form').addEventListener('submit', async (e) => {
   // Re-hydrate CSRF if we booted offline and came back online before uploading
   if (!csrfToken) {
     status('upload-progress', 'Connecting…');
-    const sess = await api('/auth/session');
+    const sess = await checkSession();
     if (uploadAbortController !== controller) return;
     if (sess.ok) {
-      csrfToken = sess.data.csrfToken;
       libraryId = sess.data.libraryId || libraryId;
-      sessionInfo = sess.data.session;
     } else if (sess.status === 401) {
       closeUploadModal();
-      showView(false);
+      requireLogin();
       return;
     } else {
       uploadAbortController = null;
@@ -1374,7 +1448,7 @@ $('upload-form').addEventListener('submit', async (e) => {
     status('upload-progress');
     if (res.status === 401) {
       closeUploadModal();
-      showView(false);
+      requireLogin();
       return;
     }
     if (!res.aborted) {
@@ -1385,7 +1459,7 @@ $('upload-form').addEventListener('submit', async (e) => {
 
   const uploadedTitle = res.track?.title || titleFromFilename(file.name);
   if (isCurrent) closeUploadModal();
-  await triggerSync();
+  triggerSync().catch(() => {});
 
   const notes = [];
   if (res.dedupReusedMedia) notes.push('reused existing audio');
@@ -1551,9 +1625,14 @@ $('logout-btn').addEventListener('click', async () => {
     if (!ok) return;
   }
   const clearCaches = $('logout-clear-cache').checked;
-  await api('/auth/logout', { method: 'POST' });
-  await performClientLogoutCleanup(clearCaches);
-  await bootstrapSession();
+  $('logout-btn').disabled = true;
+  try {
+    await api('/auth/logout', { method: 'POST' });
+    await performClientLogoutCleanup(clearCaches);
+    await bootstrapSession();
+  } finally {
+    $('logout-btn').disabled = false;
+  }
 });
 
 // Mini-player & Full-screen sheet controls
@@ -1661,7 +1740,11 @@ window.addEventListener('beforeunload', () => {
 
 // ── Boot ──────────────────────────────────────────────────────────────────────
 applyOfflineUi();
-const registration = registerServiceWorker();
-loadHealth();
-await bootstrapSession();
-await registration;
+registerServiceWorker();
+bootstrapSession().catch(err => {
+  console.error('Could not open library', err);
+  if ($('root').ariaBusy === 'true') {
+    showView(false);
+    status('login-msg', 'Could not open local storage. Please reload to try again.', 'err');
+  }
+});

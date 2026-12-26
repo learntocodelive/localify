@@ -597,6 +597,7 @@ test('service worker caches shell, isolates media/artwork caches on activate, se
 
   const mediaBytes = new Uint8Array(2048).map((_, i) => (i * 19 + 5) & 0xff);
   let offline = false;
+  let networkCalls = 0;
 
   const swSelf = {
     location: { origin: ORIGIN },
@@ -619,6 +620,7 @@ test('service worker caches shell, isolates media/artwork caches on activate, se
   globalThis.self = swSelf;
   globalThis.caches = fakeCaches.api;
   globalThis.fetch = async (input, init = {}) => {
+    networkCalls++;
     const rawUrl = input instanceof Request ? input.url : String(input);
     const resolvedUrl = new URL(rawUrl, ORIGIN).href;
     const req = input instanceof Request ? input : new Request(resolvedUrl, init);
@@ -702,15 +704,29 @@ test('service worker caches shell, isolates media/artwork caches on activate, se
   // 3. Fetch intercepts /local-media/* as synthetic 206 Range and /api/v1/artwork/* into artwork cache
   async function swFetch(p, init) {
     let resPromise = null;
+    const background = [];
     listeners.get('fetch')({
+      waitUntil: task => background.push(task),
       request: new Request(`${ORIGIN}${p}`, init),
       respondWith: (pRes) => {
         resPromise = pRes;
       },
     });
     assert.ok(resPromise, `SW should handle ${p}`);
-    return resPromise;
+    const response = await resPromise;
+    await Promise.all(background);
+    return response;
   }
+
+  networkCalls = 0;
+  for (const path of ['/', '/?pair=TEST', '/app.js', '/ui/kit/base.css']) {
+    assert.equal((await swFetch(path)).status, 200);
+  }
+  assert.equal(networkCalls, 0, 'an installed launch should never wait for the network');
+  await (await fakeCaches.api.open(shellCacheName)).delete('/app.js');
+  assert.equal((await swFetch('/app.js')).status, 200);
+  assert.equal((await swFetch('/app.js')).status, 200);
+  assert.equal(networkCalls, 1, 'repair an evicted asset once');
 
   const rangeRes = await swFetch('/local-media/lib1/track1.m4a', { headers: { range: 'bytes=0-127' } });
   assert.equal(rangeRes.status, 206);

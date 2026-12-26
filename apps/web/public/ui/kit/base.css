@@ -13,7 +13,7 @@
   --danger: #a73424;
   --warn: #83490d;
   --radius: 16px;
-  --ease: 160ms cubic-bezier(.2,.65,.3,1);
+  --ease: 80ms cubic-bezier(.2,.65,.3,1);
   --rail: clamp(222px, 19vw, 290px);
   --dock: 94px;
   --bottom: env(safe-area-inset-bottom, 0px);
@@ -91,7 +91,7 @@ pre { white-space: pre-wrap; }
 .queue-banner { display: grid; gap: 10px; }
 .queue-banner-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
 .offline-progress { display: grid; gap: 8px; }
-.queue-banner .meter span, .offline-progress .meter span { background: var(--accent); transition: width 120ms linear; }
+.queue-banner .meter span, .offline-progress .meter span { background: var(--accent); transition: width 80ms linear; }
 #toast {
   position: fixed; bottom: calc(var(--bottom) + var(--dock) + 14px); left: 50%; transform: translateX(-50%);
   background: var(--ink); color: white; padding: 12px 20px; border-radius: 16px; z-index: 10;
@@ -109,7 +109,7 @@ pre { white-space: pre-wrap; }
   padding: max(36px, env(safe-area-inset-top)) 6vw max(34px, var(--bottom));
   background: radial-gradient(ellipse at 23% 55%, #efe7d8, transparent 55%), var(--paper);
 }
-.welcome { display: flex; align-items: center; justify-content: center; gap: 9vw; animation: enter 320ms ease-out; }
+.welcome { display: flex; align-items: center; justify-content: center; gap: 9vw; animation: enter var(--ease); }
 .sign-in { width: min(380px, 37vw); }
 .sign-in h1 { margin-bottom: 12px; }
 .sign-in p { font-size: 1rem; }
@@ -174,7 +174,7 @@ dialog {
   color: inherit; background: var(--surface); border-radius: 22px;
   box-shadow: 0 15px 60px #111b1424; overscroll-behavior: contain;
 }
-dialog[open] { animation: enter 190ms ease-out; }
+dialog[open] { animation: enter var(--ease); }
 dialog::backdrop { background: #15251f63; animation: fade var(--ease); }
 #actions-dialog, #confirm-dialog { width: min(390px, calc(100vw - 32px)); }
 .modal-card > .row:first-child { flex-wrap: nowrap; }

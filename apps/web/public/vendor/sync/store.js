@@ -262,9 +262,40 @@ export function createIndexedDbSyncStore({ dbName = SYNC_DB_NAME, indexedDBRef =
     return dbPromise;
   }
 
-  async function withTx(storeNames, mode, fn) {
+  // Reading thousands of individual records dominates warm app startup. Keep a
+  // disposable single-record copy for bulk reads, never for individual edits.
+  const listKey = name => 'list.v1.' + name;
+  const cachedStores = [STORE_NAMES.TRACKS, STORE_NAMES.PLAYLIST_ITEMS];
+
+  async function getList(name) {
+    const key = listKey(name);
+    const cached = await getOne(STORE_NAMES.META, key);
+    if (cached) return cached.value;
+
+    // Build under the same lock as invalidation, including across tabs. If the
+    // optional copy exceeds storage limits, serve the authoritative records.
     const db = await open();
-    const tx = db.transaction(storeNames, mode);
+    const tx = db.transaction([name, STORE_NAMES.META], 'readwrite');
+    const rows = await reqToPromise(tx.objectStore(name).getAll());
+    const done = txDone(tx);
+    if (rows.length >= 128) {
+      try { tx.objectStore(STORE_NAMES.META).put({ key, value: rows }); } catch {}
+    }
+    await done.catch(() => {});
+    return rows;
+  }
+
+  function writeTx(db, names, dirty = names) {
+    const invalidate = cachedStores.filter(name => dirty.includes(name));
+    if (!invalidate.length) return db.transaction(names, 'readwrite');
+    const tx = db.transaction([...new Set([...names, STORE_NAMES.META])], 'readwrite');
+    for (const name of invalidate) tx.objectStore(STORE_NAMES.META).delete(listKey(name));
+    return tx;
+  }
+
+  async function withTx(storeNames, fn) {
+    const db = await open();
+    const tx = writeTx(db, storeNames);
     const result = await fn(tx);
     await txDone(tx);
     return result;
@@ -287,13 +318,13 @@ export function createIndexedDbSyncStore({ dbName = SYNC_DB_NAME, indexedDBRef =
   }
 
   async function putOne(storeName, value) {
-    await withTx([storeName], 'readwrite', async (tx) => {
+    await withTx([storeName], async (tx) => {
       tx.objectStore(storeName).put(value);
     });
   }
 
   async function deleteOne(storeName, key) {
-    await withTx([storeName], 'readwrite', async (tx) => {
+    await withTx([storeName], async (tx) => {
       tx.objectStore(storeName).delete(key);
     });
   }
@@ -312,7 +343,6 @@ export function createIndexedDbSyncStore({ dbName = SYNC_DB_NAME, indexedDBRef =
     async replaceSnapshot({ libraryId, cursor, tracks = [], playlists = [], playlistItems = [], syncedAt = Date.now() }) {
       await withTx(
         [STORE_NAMES.TRACKS, STORE_NAMES.PLAYLISTS, STORE_NAMES.PLAYLIST_ITEMS, STORE_NAMES.META],
-        'readwrite',
         async (tx) => {
           const ts = tx.objectStore(STORE_NAMES.TRACKS);
           const ps = tx.objectStore(STORE_NAMES.PLAYLISTS);
@@ -333,10 +363,13 @@ export function createIndexedDbSyncStore({ dbName = SYNC_DB_NAME, indexedDBRef =
     },
     async applyChangesBatch({ cursor, upserts = {}, deletes = {}, syncedAt = Date.now() }) {
       const db = await open();
-      const tx = db.transaction(
-        [STORE_NAMES.TRACKS, STORE_NAMES.PLAYLISTS, STORE_NAMES.PLAYLIST_ITEMS, STORE_NAMES.META],
-        'readwrite',
-      );
+      const dirty = [];
+      if (upserts.tracks?.length || deletes.tracks?.length) dirty.push(STORE_NAMES.TRACKS);
+      if (upserts.playlist_items?.length || deletes.playlist_items?.length ||
+          deletes.tracks?.length || deletes.playlists?.length) dirty.push(STORE_NAMES.PLAYLIST_ITEMS);
+      const tx = writeTx(db,
+        [STORE_NAMES.TRACKS, STORE_NAMES.PLAYLISTS, STORE_NAMES.PLAYLIST_ITEMS, STORE_NAMES.META], dirty);
+
       const ts = tx.objectStore(STORE_NAMES.TRACKS);
       const ps = tx.objectStore(STORE_NAMES.PLAYLISTS);
       const is = tx.objectStore(STORE_NAMES.PLAYLIST_ITEMS);
@@ -388,11 +421,11 @@ export function createIndexedDbSyncStore({ dbName = SYNC_DB_NAME, indexedDBRef =
     async getAllMeta() {
       const rows = await getAll(STORE_NAMES.META);
       const out = {};
-      for (const r of rows) out[r.key] = r.value;
+      for (const r of rows) if (!r.key.startsWith('list.v1.')) out[r.key] = r.value;
       return out;
     },
     async getTracks() {
-      const rows = await getAll(STORE_NAMES.TRACKS);
+      const rows = await getList(STORE_NAMES.TRACKS);
       return rows
         .filter((r) => r && r.deleted_at == null)
         .sort((a, b) => (Number(b.created_at) || 0) - (Number(a.created_at) || 0) || String(a.id).localeCompare(String(b.id)));
@@ -407,7 +440,7 @@ export function createIndexedDbSyncStore({ dbName = SYNC_DB_NAME, indexedDBRef =
     },
     async deleteTrack(id) {
       const db = await open();
-      const tx = db.transaction([STORE_NAMES.TRACKS, STORE_NAMES.PLAYLIST_ITEMS], 'readwrite');
+      const tx = writeTx(db, [STORE_NAMES.TRACKS, STORE_NAMES.PLAYLIST_ITEMS]);
       tx.objectStore(STORE_NAMES.TRACKS).delete(id);
       const idx = tx.objectStore(STORE_NAMES.PLAYLIST_ITEMS).index('by_track');
       const items = (await reqToPromise(idx.getAll(id))) || [];
@@ -430,7 +463,7 @@ export function createIndexedDbSyncStore({ dbName = SYNC_DB_NAME, indexedDBRef =
     },
     async deletePlaylist(id) {
       const db = await open();
-      const tx = db.transaction([STORE_NAMES.PLAYLISTS, STORE_NAMES.PLAYLIST_ITEMS], 'readwrite');
+      const tx = writeTx(db, [STORE_NAMES.PLAYLISTS, STORE_NAMES.PLAYLIST_ITEMS]);
       tx.objectStore(STORE_NAMES.PLAYLISTS).delete(id);
       const idx = tx.objectStore(STORE_NAMES.PLAYLIST_ITEMS).index('by_playlist');
       const items = (await reqToPromise(idx.getAll(id))) || [];
@@ -440,7 +473,7 @@ export function createIndexedDbSyncStore({ dbName = SYNC_DB_NAME, indexedDBRef =
     async getPlaylistItems(playlistId = null) {
       let rows;
       if (playlistId === null) {
-        rows = await getAll(STORE_NAMES.PLAYLIST_ITEMS);
+        rows = await getList(STORE_NAMES.PLAYLIST_ITEMS);
       } else {
         const db = await open();
         const tx = db.transaction([STORE_NAMES.PLAYLIST_ITEMS], 'readonly');
@@ -480,7 +513,7 @@ export function createIndexedDbSyncStore({ dbName = SYNC_DB_NAME, indexedDBRef =
       await deleteOne(STORE_NAMES.OUTBOX, mutationId);
     },
     async clearOutbox() {
-      await withTx([STORE_NAMES.OUTBOX], 'readwrite', async (tx) => {
+      await withTx([STORE_NAMES.OUTBOX], async (tx) => {
         tx.objectStore(STORE_NAMES.OUTBOX).clear();
       });
     },
@@ -498,13 +531,13 @@ export function createIndexedDbSyncStore({ dbName = SYNC_DB_NAME, indexedDBRef =
       await deleteOne(STORE_NAMES.CONFLICTS, id);
     },
     async clearConflicts() {
-      await withTx([STORE_NAMES.CONFLICTS], 'readwrite', async (tx) => {
+      await withTx([STORE_NAMES.CONFLICTS], async (tx) => {
         tx.objectStore(STORE_NAMES.CONFLICTS).clear();
       });
     },
     async clearAll() {
       const allStores = Object.values(STORE_NAMES);
-      await withTx(allStores, 'readwrite', async (tx) => {
+      await withTx(allStores, async (tx) => {
         for (const name of allStores) tx.objectStore(name).clear();
       });
     },

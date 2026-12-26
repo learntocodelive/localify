@@ -710,6 +710,37 @@ test('media session: progress and sync do not republish the same artwork or play
   assert.equal(metadata[3], null);
 });
 
+test('media session: infers artwork MIME types and resolves absolute URLs when location is present', (t) => {
+  const metadata = [];
+  const origLocation = globalThis.location;
+  globalThis.location = { href: 'https://localify.example/library' };
+  t.after(() => {
+    if (origLocation === undefined) delete globalThis.location;
+    else globalThis.location = origLocation;
+  });
+
+  const ctrl = createMediaSessionController({
+    nav: { mediaSession: { set metadata(value) { metadata.push(value); } } },
+    MediaMetadataCtor: class { constructor(init) { Object.assign(this, init); } },
+    resolveArtworkUrl: (track) => track.src,
+  });
+
+  ctrl.updateMetadata({ id: 't1', title: 'A', src: '/ui/kit/coast-cover.jpg' });
+  ctrl.updateMetadata({ id: 't2', title: 'B', src: '/icon-512.png?v=1' });
+  ctrl.updateMetadata({ id: 't3', title: 'C', src: '/icon.svg' });
+  ctrl.updateMetadata({ id: 't4', title: 'D', src: '/api/v1/artwork/art-1' });
+
+  assert.deepEqual(
+    metadata.map((m) => m.artwork[0]),
+    [
+      { src: 'https://localify.example/ui/kit/coast-cover.jpg', sizes: '512x512', type: 'image/jpeg' },
+      { src: 'https://localify.example/icon-512.png?v=1', sizes: '512x512', type: 'image/png' },
+      { src: 'https://localify.example/icon.svg', sizes: '512x512', type: 'image/svg+xml' },
+      { src: 'https://localify.example/api/v1/artwork/art-1', sizes: '512x512', type: 'image/webp' },
+    ],
+  );
+});
+
 async function pausedPlayer(t) {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const audio = Object.assign(new EventTarget(), {
@@ -954,4 +985,63 @@ test('download-manager: preserves totalBytes hint and updates live progress safe
   assert.equal(manager.getStatus('lib1', 't1').active, false);
   assert.equal(manager.getStatus('lib1', 't1').state, DOWNLOAD_STATES.COMPLETE);
   assert.equal(manager.getStatus('lib1', 't1').bytesDone, 4096);
+});
+
+test('media inventory enumerates once and individual downloads avoid library scans', async () => {
+  const cache = createMockCache();
+  let scans = 0;
+  const keys = cache.keys;
+  cache.keys = () => { scans++; return keys(); };
+  const { fetchFn } = makeUpstreamFetch(makePatternBytes(2500));
+  const engine = createSliceEngine({ openCache: async () => cache, fetchFn, sliceSize: 1000 });
+  for (const mediaId of ['full', 'partial', 'empty']) {
+    await engine.prefetchTrack({ libraryId: 'A', mediaId });
+  }
+  await cache.delete('/A/partial/part-1');
+  for (let i = 0; i < 3; i++) await cache.delete('/A/empty/part-' + i);
+  await cache.put('/A/orphan/part-2', new Response('orphan'));
+  await cache.put('/B/other/part-0', new Response('other'));
+  const status = await engine.getCachedSliceIndexes('A', 'partial');
+  assert.deepEqual(status.cachedSlices, [0, 2]);
+  assert.equal(scans, 0);
+  const all = await engine.listCachedMedia('A');
+  assert.equal(scans, 1);
+  assert.deepEqual(all.partial, status);
+  assert.equal(all.partial.bytesDone, 1500);
+  assert.equal(all.full.state, DOWNLOAD_STATES.COMPLETE);
+  assert.equal(all.empty.state, DOWNLOAD_STATES.ABSENT);
+  assert.deepEqual(all.orphan.cachedSlices, [2]);
+  assert.equal(all.other, undefined);
+});
+
+test('bulk downloads deduplicate, allow requeue after cancellation and retain FIFO order', async () => {
+  const order = [];
+  const manager = createDownloadManager({
+    concurrency: 1,
+    downloadFn: async ({ mediaId }) => {
+      order.push(mediaId);
+      return { ok: true };
+    },
+  });
+  const items = ['a', 'b', 'c', 'b'].map(mediaId => ({ mediaId, libraryId: 'lib' }));
+  assert.equal(manager.downloadAll(items).added, 3);
+  assert.equal(manager.cancel('lib', 'b'), true);
+  assert.equal(manager.downloadAll(items).added, 1);
+  await manager.waitForIdle();
+  assert.deepEqual(order, ['a', 'c', 'b']);
+});
+
+test('player shares read-only play order between ticks and replaces it on shuffle', async () => {
+  const tracks = [{ id: 'a' }, { id: 'b' }];
+  const player = createPlayerEngine({ getLibraryTracks: () => tracks });
+  await player.playTrack('a', { queueTracks: tracks });
+  const before = player.getState();
+  player.setTime(2);
+  const after = player.getState();
+  assert.equal(before.queue, after.queue);
+  assert.equal(before.originalQueue, after.originalQueue);
+  assert.throws(() => after.queue.pop(), TypeError);
+  player.toggleShuffle();
+  assert.notEqual(player.getState().queue, before.queue);
+  assert.deepEqual(before.queue, ['a', 'b']);
 });

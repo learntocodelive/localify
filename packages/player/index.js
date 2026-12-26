@@ -139,6 +139,7 @@ export function createPlayerEngine({
   }
 
   const trackMap = new Map();
+  let indexedLibrary;
 
   function syncTrackMap(tracks = getLibraryTracks()) {
     for (const t of tracks) {
@@ -193,8 +194,10 @@ export function createPlayerEngine({
       currentTrack: currentTrack(),
       currentTrackId: currentTrackId(),
       currentIndex,
-      queue: [...queue],
-      originalQueue: [...originalQueue],
+      // Play order is replaced on change. Reuse it across time updates, seeks
+      // and buffering events without exposing mutable player state.
+      queue: Object.freeze(queue),
+      originalQueue: Object.freeze(originalQueue),
       currentTime,
       duration,
       shuffle,
@@ -248,6 +251,7 @@ export function createPlayerEngine({
 
   function setTracks(tracks) {
     syncTrackMap(tracks);
+    indexedLibrary = tracks;
     emit();
   }
 
@@ -260,7 +264,8 @@ export function createPlayerEngine({
    * Starts playing `trackOrId`. Optionally replaces the queue.
    */
   async function playTrack(trackOrId, { queueTracks = null, startTime = 0, isAutoplay = false } = {}) {
-    syncTrackMap();
+    const library = getLibraryTracks();
+    if (library !== indexedLibrary) syncTrackMap(library);
     const targetId = typeof trackOrId === 'string' ? trackOrId : trackOrId?.id;
     if (!targetId) return { ok: false, reason: 'missing-track-id' };
     if (typeof trackOrId === 'object' && trackOrId) {
@@ -599,7 +604,8 @@ export function createPlayerEngine({
     }
     if (!saved || typeof saved !== 'object') return false;
 
-    syncTrackMap();
+    const library = getLibraryTracks();
+    if (library !== indexedLibrary) syncTrackMap(library);
     if (Array.isArray(saved.originalQueue)) {
       originalQueue = saved.originalQueue.filter((id) => typeof id === 'string');
     }

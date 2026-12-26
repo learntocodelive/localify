@@ -89,11 +89,16 @@ export function renderVolume(audio) {
 }
 
 const QUEUE_PAGE_SIZE = 30;
+let queueTracks;
+let byId;
 function renderQueue(snap, tracks, play) {
   const size = QUEUE_PAGE_SIZE;
   const page = Math.max(0, Math.floor(snap.currentIndex / size));
   const list = $('queue-preview');
-  const byId = new Map(tracks.map(t => [t.id, t]));
+  if (queueTracks !== tracks) {
+    queueTracks = tracks;
+    byId = new Map(tracks.map(t => [t.id, t]));
+  }
   $('queue-count').textContent = trackCount(snap.queue.length);
   $('queue-pages').hidden = snap.queue.length <= size;
   function showPage(number) {
@@ -125,10 +130,11 @@ export function isPlaying(snap) {
 
 let previous;
 let previousTracks;
+let displayedQueue;
 export function renderPlayer(snap, tracks, seeking, play, moods, getStatus) {
   const track = snap.currentTrack;
   const active = isPlaying(snap);
-  if (!seeking) {
+  if (!seeking && (!previous || previous.currentTime !== snap.currentTime || previous.duration !== snap.duration)) {
     const elapsed = fmtTime(snap.currentTime);
     for (const prefix of ['', 'mini-']) {
       const bar = $(prefix + 'seek-bar');
@@ -143,10 +149,10 @@ export function renderPlayer(snap, tracks, seeking, play, moods, getStatus) {
     $('mini-progress-fill').style.width = (snap.duration ? 100 * snap.currentTime / snap.duration : 0) + '%';
   }
 
-  if (previousTracks !== tracks || previous?.generation !== snap.generation ||
-      previous?.currentIndex !== snap.currentIndex || previous?.shuffle !== snap.shuffle ||
-      previous?.queue.length !== snap.queue.length) {
+  if ($('player-sheet').open && (queueTracks !== tracks || displayedQueue?.queue !== snap.queue ||
+      displayedQueue?.currentIndex !== snap.currentIndex)) {
     renderQueue(snap, tracks, play);
+    displayedQueue = snap;
   }
   if (previousTracks !== tracks || previous?.currentTrack !== track || previous?.state !== snap.state ||
       previous?.error !== snap.error || !previous) {

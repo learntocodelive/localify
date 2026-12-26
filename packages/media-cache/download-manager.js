@@ -26,8 +26,8 @@ export function createDownloadManager({
   const maxConcurrency = Math.max(1, Math.floor(concurrency));
   /** @type {Map<string, object>} */
   const records = new Map();
-  /** @type {Array<{ libraryId: string, mediaId: string, upstreamUrl?: string }>} */
-  const pending = [];
+  /** @type {Map<string, { libraryId: string, mediaId: string, upstreamUrl?: string }>} */
+  const pending = new Map();
   /** @type {Map<string, AbortController>} */
   const active = new Map();
 
@@ -57,7 +57,7 @@ export function createDownloadManager({
     try {
       onProgress({
         ...entry,
-        queuePending: pending.length,
+        queuePending: pending.size,
         queueActive: active.size,
       });
     } catch {
@@ -86,9 +86,9 @@ export function createDownloadManager({
   }
 
   function pump() {
-    while (active.size < maxConcurrency && pending.length > 0) {
-      const task = pending.shift();
-      const k = keyFor(task.libraryId, task.mediaId);
+    while (active.size < maxConcurrency && pending.size > 0) {
+      const [k, task] = pending.entries().next().value;
+      pending.delete(k);
       if (active.has(k)) continue;
 
       const controller = new AbortController();
@@ -195,10 +195,10 @@ export function createDownloadManager({
     for (const item of list) {
       if (!item?.libraryId || !item?.mediaId) continue;
       const k = keyFor(item.libraryId, item.mediaId);
-      if (active.has(k) || pending.some((t) => keyFor(t.libraryId, t.mediaId) === k)) continue;
+      if (active.has(k) || pending.has(k)) continue;
       const existing = records.get(k);
       if (existing?.state === DOWNLOAD_STATES.COMPLETE) continue;
-      pending.push({
+      pending.set(k, {
         libraryId: item.libraryId,
         mediaId: item.mediaId,
         upstreamUrl: item.upstreamUrl,
@@ -211,7 +211,7 @@ export function createDownloadManager({
       added += 1;
     }
     pump();
-    return { added, pending: pending.length, active: active.size };
+    return { added, pending: pending.size, active: active.size };
   }
 
   function downloadTrack(item) {
@@ -228,9 +228,7 @@ export function createDownloadManager({
 
   function cancel(libraryId, mediaId) {
     const k = keyFor(libraryId, mediaId);
-    const idx = pending.findIndex((t) => keyFor(t.libraryId, t.mediaId) === k);
-    if (idx !== -1) {
-      pending.splice(idx, 1);
+    if (pending.delete(k)) {
       upsert(libraryId, mediaId, { queued: false });
       return true;
     }
@@ -244,8 +242,8 @@ export function createDownloadManager({
 
   function cancelAll() {
     let cancelled = 0;
-    while (pending.length > 0) {
-      const task = pending.shift();
+    for (const [key, task] of pending) {
+      pending.delete(key);
       upsert(task.libraryId, task.mediaId, { queued: false });
       cancelled += 1;
     }
@@ -328,14 +326,14 @@ export function createDownloadManager({
 
   function getQueueInfo() {
     return {
-      pending: pending.length,
+      pending: pending.size,
       active: active.size,
       concurrency: maxConcurrency,
     };
   }
 
   async function waitForIdle() {
-    while (active.size > 0 || pending.length > 0) {
+    while (active.size > 0 || pending.size > 0) {
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
   }

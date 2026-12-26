@@ -529,3 +529,17 @@ test('Offline search and filtering across title, artist, album, genre, moods, BP
   assert.equal((await dev.engine.searchTracks('', { mood: 'focus', minBpm: 130 })).length, 1);
   assert.equal((await dev.engine.searchTracks('', { maxEnergy: 0.5 })).length, 1);
 });
+
+test('an offline sync attempt does not block the next reconnect', async () => {
+  const store = createMemorySyncStore();
+  await store.replaceSnapshot({ libraryId: 'lib', cursor: 1 });
+  let online = false;
+  const engine = createSyncEngine({
+    store,
+    isOnline: () => online,
+    fetchFn: async () => Response.json({ changes: [], nextCursor: 2 }),
+  });
+  assert.equal((await engine.sync()).offline, true);
+  online = true;
+  assert.equal((await engine.sync()).cursor, 2);
+});

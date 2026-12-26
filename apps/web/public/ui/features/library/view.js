@@ -170,6 +170,7 @@ let currentId;
 let playing = false;
 
 export function updateDownload(status) {
+  if (!mediaRows.has(status.mediaId)) return;
   const p = downloadProgress(status);
   const busy = Boolean(status.active || status.queued);
   const done = status.state === 'COMPLETE';
@@ -242,7 +243,9 @@ function indexRow(map, key, row) {
   map.get(key).push(row);
 }
 
+let rowTemplate;
 function trackRow() {
+  if (rowTemplate) return rowTemplate.cloneNode(true);
   const row = node('div', 'track-row track-grid');
   row.innerHTML = `
     <button class="track-main" type="button">
@@ -255,11 +258,12 @@ function trackRow() {
     <button type="button" class="tool download"></button>
     <button type="button" class="tool more" aria-haspopup="dialog">${icon('more')}</button>
     <span class="track-row-progress" aria-hidden="true"></span>`;
+  rowTemplate = row.cloneNode(true);
   return row;
 }
 
 // Render long lists in pages. The full filtered set still drives playback and downloads.
-const PAGE_SIZE = 80;
+const PAGE_SIZE = 32;
 let nextPageObserver;
 let lastCollection;
 

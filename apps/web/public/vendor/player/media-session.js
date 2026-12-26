@@ -3,6 +3,24 @@
  * Safely no-ops on environments without `navigator.mediaSession` (e.g. Node tests).
  */
 
+function artworkMimeType(src) {
+  const clean = String(src).split(/[?#]/, 1)[0].toLowerCase();
+  if (clean.endsWith('.png')) return 'image/png';
+  if (clean.endsWith('.jpg') || clean.endsWith('.jpeg')) return 'image/jpeg';
+  if (clean.endsWith('.svg')) return 'image/svg+xml';
+  return 'image/webp';
+}
+
+function resolveAbsoluteArtworkUrl(src) {
+  if (!src) return null;
+  if (typeof location === 'undefined' || !location?.href) return src;
+  try {
+    return new URL(src, location.href).href;
+  } catch {
+    return src;
+  }
+}
+
 export function createMediaSessionController({
   nav = typeof navigator !== 'undefined' ? navigator : null,
   MediaMetadataCtor = typeof MediaMetadata !== 'undefined' ? MediaMetadata : null,
@@ -55,14 +73,14 @@ export function createMediaSessionController({
     try {
       // Replacing MediaMetadata makes the lock screen reload even identical artwork.
       // Compare the displayed fields as sync can edit a track without changing its ID.
-      const src = track && resolveArtworkUrl(track);
+      const src = track && resolveAbsoluteArtworkUrl(resolveArtworkUrl(track));
       const key = track ? JSON.stringify([track.id, track.title, track.artist, track.album, src]) : null;
       if (key === lastMetadataKey) return;
       session.metadata = track ? new MediaMetadataCtor({
         title: track.title || 'Untitled Track',
         artist: track.artist || 'Unknown Artist',
         album: track.album || 'Localify',
-        artwork: src ? [{ src, sizes: '512x512', type: src.endsWith('.svg') ? 'image/svg+xml' : 'image/webp' }] : [],
+        artwork: src ? [{ src, sizes: '512x512', type: artworkMimeType(src) }] : [],
       }) : null;
       lastMetadataKey = key;
       lastPositionUpdateAt = 0;
