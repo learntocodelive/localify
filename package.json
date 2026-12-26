@@ -25,6 +25,7 @@
     "m4:test": "node --test tests/m4.test.mjs",
     "m5:test": "node --test tests/m5.test.mjs",
     "m6:test": "node --test tests/m6.test.mjs",
+    "yt-audio": "node scripts/youtube-audio.mjs",
     "backup": "node scripts/backup.mjs",
     "restore": "node scripts/restore.mjs",
     "db:migrate": "node scripts/migrate-d1.mjs",
