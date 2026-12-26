@@ -1037,7 +1037,48 @@ async function stepProvision(config, secrets, wrangler, cfAuthenticated) {
     return;
   }
 
-  // When app code exists, run migrations, upload Worker secrets (via stdin), and deploy
+  // Prefer Cloudflare REST API scripts when an API token is configured —
+  // they read .localify/config.json and .localify/secrets.env directly (no wrangler download
+  // and no need to edit wrangler.jsonc with your real D1 ID or bucket).
+  if (useApi) {
+    const migrateScript = path.join(ROOT_DIR, 'scripts', 'migrate-d1.mjs');
+    const deployScript = path.join(ROOT_DIR, 'scripts', 'deploy-worker.mjs');
+
+    if (hasMigrations && fs.existsSync(migrateScript)) {
+      const applyMig = await askConfirm('Apply D1 SQL migrations to remote database?', true);
+      if (applyMig) {
+        const migRes = spawnSync(process.execPath, [migrateScript], { stdio: 'inherit' });
+        if (migRes.status === 0) ok('D1 migrations applied.');
+        else fail('D1 migrations failed. You can retry with: pnpm run db:migrate');
+      }
+    }
+
+    if (fs.existsSync(deployScript)) {
+      const shouldDeploy = await askConfirm('Deploy Worker + Static Assets + secrets now?', true);
+      if (shouldDeploy) {
+        const deployRes = spawnSync(process.execPath, [deployScript], { stdio: 'inherit' });
+        if (deployRes.status === 0) ok('Deployed Localify Worker + PWA!');
+        else fail('Deploy failed. You can retry with: pnpm run deploy');
+      }
+    }
+    return;
+  }
+
+  // Wrangler OAuth fallback: ensure wrangler.jsonc no longer has placeholder IDs/buckets.
+  const wranglerCfgPath = path.join(ROOT_DIR, 'wrangler.jsonc');
+  if (fs.existsSync(wranglerCfgPath)) {
+    const rawCfg = fs.readFileSync(wranglerCfgPath, 'utf8');
+    if (rawCfg.includes('<YOUR_')) {
+      console.log('');
+      warn('wrangler.jsonc still contains placeholder values (<YOUR_...>).');
+      info('For zero-config deployment without editing wrangler.jsonc, re-run setup with a Cloudflare API token:');
+      info('  pnpm run setup --from 2');
+      info('Or replace the placeholders in wrangler.jsonc with values from .localify/config.json before running wrangler.');
+      return;
+    }
+  }
+
+  // When app code exists and wrangler.jsonc is configured, run migrations, upload Worker secrets (via stdin), and deploy
   if (hasMigrations) {
     const applyMig = await askConfirm('Apply D1 SQL migrations to remote database?', true);
     if (applyMig) {

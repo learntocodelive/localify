@@ -1,5 +1,9 @@
 {
   "$schema": "./node_modules/wrangler/config-schema.json",
+  // Template config for optional Wrangler CLI usage.
+  // The recommended setup/deploy scripts (`pnpm run setup`, `pnpm run db:migrate`, `pnpm run deploy`)
+  // read `.localify/config.json` and `.localify/secrets.env` directly via Cloudflare's REST API,
+  // so you do not need to put your real IDs or secrets in this file.
   "name": "localify",
   "main": "apps/worker/src/index.js",
   "compatibility_date": "2026-12-01",
@@ -11,7 +15,7 @@
     {
       "binding": "DB",
       "database_name": "localify-db",
-      "database_id": "04135b65-b934-4582-834f-80cb6f81173b",
+      "database_id": "<YOUR_D1_DATABASE_ID>",
       "migrations_dir": "migrations"
     }
   ],
@@ -22,8 +26,8 @@
     "MONTHLY_WRITE_LIMIT": "100000",
     "MONTHLY_READ_LIMIT": "2000000",
     "MONTHLY_EGRESS_LIMIT_MIB": "15000",
-    "B2_BUCKET": "localify-media",
-    "B2_ENDPOINT": "s3.eu-central-003.backblazeb2.com",
-    "B2_REGION": "eu-central-003"
+    "B2_BUCKET": "<YOUR_B2_BUCKET>",
+    "B2_ENDPOINT": "s3.<YOUR_B2_REGION>.backblazeb2.com",
+    "B2_REGION": "<YOUR_B2_REGION>"
   }
 }

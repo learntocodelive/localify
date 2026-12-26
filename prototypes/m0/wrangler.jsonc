@@ -9,8 +9,8 @@
   },
   "vars": {
     "STORAGE_PROFILE": "b2",
-    "B2_BUCKET": "localify-media",
-    "B2_ENDPOINT": "s3.eu-central-003.backblazeb2.com",
-    "B2_REGION": "eu-central-003"
+    "B2_BUCKET": "<YOUR_B2_BUCKET>",
+    "B2_ENDPOINT": "s3.<YOUR_B2_REGION>.backblazeb2.com",
+    "B2_REGION": "<YOUR_B2_REGION>"
   }
 }

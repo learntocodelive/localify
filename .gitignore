@@ -2,6 +2,11 @@
 .localify/
 backups/
 downloads/
+credentials.json
+cookies.txt
+*.pem
+*.key
+wrangler.local.jsonc
 .env
 .env.*
 !.env.example

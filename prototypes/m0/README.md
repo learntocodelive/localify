@@ -33,7 +33,7 @@ pnpm dlx wrangler deploy --config prototypes/m0/wrangler.jsonc
 - **Desktop Chrome**
   - [x] Unit tests pass (`pnpm run m0:test` — 7/7 pass)
   - [x] Automated SW Range probes pass (`bytes=0-1`, full `206` SHA-256 match, cross-slice `206`, `HEAD`, `416`, `0` upstream requests while cached, offline seek, `0.0%` redundant bytes, Track 1 → Track 2 auto-advance, `0` console errors)
-  - [x] Live B2 4.80 MiB PUT / SHA-256 / 1 MiB Range `206` / DELETE verified (`localify-media`, `eu-central-003`)
+  - [x] Live B2 4.80 MiB PUT / SHA-256 / 1 MiB Range `206` / DELETE verified (private B2 bucket)
 - **Chrome Android (Physical Phone)**
   - [ ] Install PWA from HTTPS URL & confirm SW active
   - [ ] Play Track 3 (150s, 3 slices), seek across 1 MiB boundaries while offline
@@ -45,7 +45,7 @@ pnpm dlx wrangler deploy --config prototypes/m0/wrangler.jsonc
 
 ## Measured Prototype Findings (2026-12-23)
 
-- **Live Deployed URL:** `https://localify-m0.learntocode-live.workers.dev` (deployed via [deploy-api.mjs](scripts/deploy-api.mjs) using Cloudflare Direct Upload API; fixtures stored privately at `localify-media/m0/*.m4a` on Backblaze B2 `eu-central-003`).
+- **Live Deployed URL (example):** `https://localify-m0.<your-subdomain>.workers.dev` (deployed via [deploy-api.mjs](scripts/deploy-api.mjs) using Cloudflare Direct Upload API; fixtures stored privately at `<your-b2-bucket>/m0/*.m4a` on Backblaze B2).
 - **Live Cloudflare Worker → Backblaze B2 upload & checksum benchmarks (4.80 MiB):**
   - `mode=sha256`: HTTP `200`, `hashMatch: true`, `upload=668 ms`, `delete=59 ms`, **`total=756 ms`** (`~7.2 MiB/s` edge↔B2, no Workers Free `1102` CPU error).
   - `mode=sha1`: HTTP `200`, `upload=539 ms`, `delete=72 ms`, **`total=655 ms`**.
